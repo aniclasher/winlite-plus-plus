@@ -3300,7 +3300,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     app.state.requestAnimTick = [&app]() { app.animating = true; };
 
     app.launcher.setSearchFilter([&app](const std::wstring& q) {
-        return app.apps.search(q);
+        size_t s = 0;
+        while (s < q.size() && iswspace(q[s])) ++s;
+        std::wstring t = q.substr(s);
+        const bool isBrowsingAll = t.empty() || t == L">";
+        const size_t cap = isBrowsingAll
+            ? 0
+            : static_cast<size_t>(std::clamp(app.state.config.launcherMaxResults, 4, 32));
+        return app.apps.search(q, cap);
     });
     app.controlCenter.setElevated(app.state.isElevated);
 

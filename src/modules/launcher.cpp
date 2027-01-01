@@ -380,9 +380,12 @@ void LauncherModule::refreshResults(const AppState& state, bool resetSelection) 
             }
         }
 
-        const size_t maxResults = static_cast<size_t>(std::clamp(state.config.launcherMaxResults, 4, 32));
-        if (results_.size() > maxResults) {
-            results_.resize(maxResults);
+        const bool isBrowsingAll = qLower.empty() || qLower == L">";
+        if (!isBrowsingAll) {
+            const size_t maxResults = static_cast<size_t>(std::clamp(state.config.launcherMaxResults, 4, 32));
+            if (results_.size() > maxResults) {
+                results_.resize(maxResults);
+            }
         }
     }
 

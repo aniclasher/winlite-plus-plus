@@ -1013,7 +1013,7 @@ std::vector<AppEntry> AppIndexService::search(const std::wstring& query, size_t 
             if (a.matchScore != b.matchScore) return a.matchScore > b.matchScore;
             return a.name < b.name;
         });
-        if (results.size() > maxResults) results.resize(maxResults);
+        if (maxResults > 0 && results.size() > maxResults) results.resize(maxResults);
         return results;
     }
 
@@ -1021,7 +1021,7 @@ std::vector<AppEntry> AppIndexService::search(const std::wstring& query, size_t 
     std::wstring qLower = toLowerW(trimmed);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        results.reserve(std::min(impl_->apps.size(), maxResults * 2));
+        results.reserve(maxResults > 0 ? std::min(impl_->apps.size(), maxResults * 2) : impl_->apps.size());
         for (const auto& app : impl_->apps) {
             const SystemSettingsEntry* sysEntry = findSystemSettingsEntry(app.path);
             const int bonus = sysEntry ? sysEntry->priorityBonus : 0;
@@ -1048,7 +1048,7 @@ std::vector<AppEntry> AppIndexService::search(const std::wstring& query, size_t 
         return toLowerW(a.name) < toLowerW(b.name);
     });
 
-    if (results.size() > maxResults) results.resize(maxResults);
+    if (maxResults > 0 && results.size() > maxResults) results.resize(maxResults);
     return results;
 }
 
