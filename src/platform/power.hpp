@@ -44,6 +44,8 @@ public:
     // Optional runtime controls (safe to call before or after setTaskbarHidden).
     void setHookDllEnabled(bool enabled);
     bool isHookDllEnabled() const noexcept { return hookDllEnabled_; }
+    void setAltTabHookEnabled(bool enabled);
+    bool isAltTabHookEnabled() const noexcept { return altTabHookEnabled_; }
     void setDiagnosticsLog(bool enabled);
     bool isDiagnosticsLogEnabled() const noexcept { return diagnosticsLog_; }
 
@@ -77,6 +79,7 @@ private:
     bool origPrimaryVis_      = true;
     bool taskbarHidden_       = false;
     bool hookDllEnabled_      = true;
+    bool altTabHookEnabled_   = true;
     bool diagnosticsLog_      = false;
     bool savedAppBarState_    = false;
     bool modifiedAppBarState_ = false;

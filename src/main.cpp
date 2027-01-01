@@ -4,6 +4,7 @@
 #include "core/draw_surface.hpp"
 #include "core/geometry.hpp"
 #include "core/theme.hpp"
+#include "hook/taskbar_hook_ipc.hpp"
 #include "modules/bar.hpp"
 #include "modules/dashboard.hpp"
 #include "modules/launcher.hpp"
@@ -393,6 +394,7 @@ struct ShellApp {
     HANDLE mutex = nullptr;
     UINT taskbarCreatedMsg = 0;
     UINT remoteWinTapMsg = 0;
+    UINT remoteAltTabMsg = 0;
     HHOOK kbdHook = nullptr;
     HWINEVENTHOOK fsEventHookFg  = nullptr;
     HWINEVENTHOOK fsEventHookLoc = nullptr;
@@ -620,7 +622,7 @@ IUiModule* getDrawerModule(ShellApp& app, DrawerId id) {
     }
 }
 
-void syncHookFlags(const ShellApp& app);
+void syncHookFlags(ShellApp& app);
 
 void enforceTaskbarIfActive(ShellApp& app) {
     if (app.pendingTaskbarHide && app.state.config.hideTaskbar) {
@@ -796,7 +798,7 @@ void syncDesktopNames(ShellApp& app) {
     }
 }
 
-void syncHookFlags(const ShellApp& app) {
+void syncHookFlags(ShellApp& app) {
     g_hookCustomAltTab.store(app.state.config.customAltTab, std::memory_order_relaxed);
     g_hookTaskbarHidden.store(app.state.taskbarHidden, std::memory_order_relaxed);
     g_hookSuppressWinShell.store(app.state.config.suppressWinShellKeys, std::memory_order_relaxed);
@@ -805,6 +807,7 @@ void syncHookFlags(const ShellApp& app) {
     g_hookAltTabActive.store(app.state.activeDrawer == DrawerId::AltTab, std::memory_order_relaxed);
     g_hookFullscreenHidden.store(app.state.fullscreenHidden, std::memory_order_relaxed);
     g_fsAutoHideEnabled.store(app.state.config.autoHideFullscreen, std::memory_order_relaxed);
+    app.power.setAltTabHookEnabled(app.state.config.customAltTab && !app.state.fullscreenHidden);
 }
 
 void pinShellWindowsToAllDesktops(ShellApp& app) {
@@ -1291,6 +1294,54 @@ void updateFullscreenState(ShellApp& app) {
     enforceTaskbarIfActive(app);
 }
 
+bool focusDrawerWindow(HWND hwnd) {
+    if (!hwnd) return false;
+    if (SetForegroundWindow(hwnd)) {
+        SetFocus(hwnd);
+        return true;
+    }
+    HWND curFg = GetForegroundWindow();
+    DWORD curTid = GetCurrentThreadId();
+    DWORD fgTid = curFg ? GetWindowThreadProcessId(curFg, nullptr) : 0;
+    bool attached = (fgTid && fgTid != curTid)
+        ? (AttachThreadInput(curTid, fgTid, TRUE) != FALSE)
+        : false;
+    bool ok = (SetForegroundWindow(hwnd) != FALSE);
+    SetFocus(hwnd);
+    if (attached) AttachThreadInput(curTid, fgTid, FALSE);
+    return ok;
+}
+
+void openDrawer(ShellApp& app, DrawerId id);
+
+void handleAltTabStep(ShellApp& app, int delta, bool sticky, bool fromRemoteHook) {
+    if (sticky) g_hookAltTabSticky.store(true, std::memory_order_relaxed);
+    if (app.state.activeDrawer != DrawerId::AltTab) {
+        g_hookAltTabSticky.store(sticky, std::memory_order_relaxed);
+        openDrawer(app, DrawerId::AltTab);
+        if (app.state.windows.size() > 1) {
+            app.altTab.stepSelection(delta, app.state);
+        }
+        // When triggered from Explorer's hook (e.g., over Task Manager / admin windows),
+        // WH_KEYBOARD_LL missed the original Alt keydown. Once drawerHwnd owns foreground,
+        // GetAsyncKeyState(VK_MENU) is no longer UIPI-blocked so we can detect quick taps.
+        if (fromRemoteHook && !sticky && app.drawerHwnd &&
+            GetForegroundWindow() == app.drawerHwnd) {
+            const bool altStillDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            if (altStillDown) {
+                g_hookAltDown.store(true, std::memory_order_relaxed);
+            } else if (app.altTab.selectedHwnd() != nullptr) {
+                app.altTab.commitSelection(app.state);
+                return;
+            }
+        }
+    } else {
+        app.altTab.stepSelection(delta, app.state);
+    }
+    app.dirtyDrawer = true;
+    app.animating = true;
+}
+
 void closeActiveDrawer(ShellApp& app) {
     if (app.drawerHwnd && GetCapture() == app.drawerHwnd) {
         ReleaseCapture();
@@ -1432,8 +1483,7 @@ void openDrawer(ShellApp& app, DrawerId id) {
     updateFrameRegion(app, true);
 
     if (mod->wantsFocus()) {
-        SetForegroundWindow(app.drawerHwnd);
-        SetFocus(app.drawerHwnd);
+        focusDrawerWindow(app.drawerHwnd);
     }
 
     app.dirtyFrame = true;
@@ -3701,6 +3751,42 @@ LRESULT CALLBACK DrawerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
 
+        case WM_SYSKEYDOWN:
+            // Fallback when Alt is held while AltTab drawer has focus (e.g. after remote
+            // handoff from an elevated window or if WH_KEYBOARD_LL skipped an event).
+            if (app.state.activeDrawer == DrawerId::AltTab) {
+                if (wp == VK_MENU || wp == VK_LMENU || wp == VK_RMENU) {
+                    g_hookAltDown.store(true, std::memory_order_relaxed);
+                    return 0;
+                }
+                if (wp == VK_ESCAPE) {
+                    closeActiveDrawer(app);
+                    return 0;
+                }
+                if (mod) {
+                    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if (mod->onKeyDown(static_cast<UINT>(wp), ctrl, shift, true, app.state)) {
+                        app.dirtyDrawer = true;
+                        app.animating = true;
+                        return 0;
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+            if (app.state.activeDrawer == DrawerId::AltTab &&
+                (wp == VK_MENU || wp == VK_LMENU || wp == VK_RMENU)) {
+                g_hookAltDown.store(false, std::memory_order_relaxed);
+                if (!g_hookAltTabSticky.load(std::memory_order_relaxed)) {
+                    app.altTab.commitSelection(app.state);
+                }
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+
         case WM_CHAR:
             if (app.state.activeDrawer == DrawerId::Launcher && app.launcherEdgeOpened) {
                 app.launcherEdgeOpened = false;
@@ -3779,6 +3865,22 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         app.apps.rescanAsync();
         raiseTopmost(app);
         markAllDirty(app);
+        return 0;
+    }
+
+    if (app.remoteAltTabMsg != 0 && msg == app.remoteAltTabMsg) {
+        const int delta = static_cast<int>(wp);
+        const bool sticky = (LOWORD(lp) != 0);
+        const UINT source = HIWORD(lp);
+        if (app.state.config.diagnosticsLog) {
+            wchar_t dbg[160]{};
+            swprintf_s(dbg, L"[WinLite++] WinLitePP_RemoteAltTab received (delta=%d, sticky=%d, source=%u, fsHidden=%d)\r\n",
+                       delta, sticky ? 1 : 0, source, app.state.fullscreenHidden ? 1 : 0);
+            OutputDebugStringW(dbg);
+        }
+        if (app.state.config.customAltTab && !app.state.fullscreenHidden) {
+            handleAltTabStep(app, delta, sticky, true);
+        }
         return 0;
     }
 
@@ -4042,18 +4144,7 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_ALTTAB_STEP: {
             int delta = static_cast<int>(wp);
             bool sticky = (lp != 0);
-            if (sticky) g_hookAltTabSticky.store(true, std::memory_order_relaxed);
-            if (app.state.activeDrawer != DrawerId::AltTab) {
-                g_hookAltTabSticky.store(sticky, std::memory_order_relaxed);
-                openDrawer(app, DrawerId::AltTab);
-                if (app.state.windows.size() > 1) {
-                    app.altTab.stepSelection(delta, app.state);
-                }
-            } else {
-                app.altTab.stepSelection(delta, app.state);
-            }
-            app.dirtyDrawer = true;
-            app.animating = true;
+            handleAltTabStep(app, delta, sticky, false);
             return 0;
         }
 
@@ -4247,9 +4338,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     RegisterClassExW(&msgWc);
     app.msgHwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kMsgClass, L"WinLitePPMsg",
                                   WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInstance, nullptr);
-    app.remoteWinTapMsg = RegisterWindowMessageW(L"WinLitePP_RemoteWinTap");
+    app.remoteWinTapMsg = RegisterWindowMessageW(hook_ipc::kWinTapMsgName);
     if (app.msgHwnd && app.remoteWinTapMsg != 0) {
         ChangeWindowMessageFilterEx(app.msgHwnd, app.remoteWinTapMsg, MSGFLT_ALLOW, nullptr);
+    }
+    app.remoteAltTabMsg = RegisterWindowMessageW(hook_ipc::kAltTabMsgName);
+    if (app.msgHwnd && app.remoteAltTabMsg != 0) {
+        ChangeWindowMessageFilterEx(app.msgHwnd, app.remoteAltTabMsg, MSGFLT_ALLOW, nullptr);
     }
     g_fsEventMsgHwnd.store(app.msgHwnd, std::memory_order_relaxed);
 

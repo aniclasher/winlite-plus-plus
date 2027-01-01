@@ -1,3 +1,5 @@
+#include "taskbar_hook_ipc.hpp"
+
 #include <windows.h>
 #include <commctrl.h>
 #include <objbase.h>
@@ -8,29 +10,13 @@
 
 namespace {
 
+using namespace winlite::hook_ipc;
+
 constexpr UINT_PTR kTraySubclassId    = 0x574C5050; // "WLPP"
 constexpr UINT_PTR kProgmanSubclassId = 0x574C504D; // "WLPM"
 
-constexpr wchar_t kShmName[]        = L"Local\\WinLitePP_TaskbarHook_Shm";
-constexpr wchar_t kAliveEventName[] = L"Local\\WinLitePP_TaskbarHook_Alive";
-constexpr wchar_t kHookCmdMsgName[] = L"WinLitePP_TaskbarHookCmd";
-constexpr wchar_t kWinTapMsgName[]  = L"WinLitePP_RemoteWinTap";
-constexpr wchar_t kHostMsgClass[]   = L"WinLitePPMsgWnd";
-
-// WPARAM source tags posted with WinLitePP_RemoteWinTap (for diagnostics).
-constexpr WPARAM kTapSourceShowStartView   = 1;
-constexpr WPARAM kTapSourceGetMsgTasklist  = 2;
-constexpr WPARAM kTapSourceProgmanTasklist = 3;
-constexpr WPARAM kTapSourceTrayTasklist    = 4;
-
 constexpr ULONGLONG kWinTapDebounceMs = 100;
-
-struct TaskbarHookShm {
-    volatile LONG suppressTaskbar; // 1 = keep tray hidden + intercept Win/SC_TASKLIST
-    volatile LONG unloadFlag;      // 1 = remove subclasses, restore vtable, optionally restore visibility
-    volatile DWORD hostPid;        // WinLite++ PID
-    volatile LONG diagnosticsLog;  // 1 = emit OutputDebugStringW diagnostics
-};
+constexpr ULONGLONG kAltTabDebounceMs = 35;
 
 // Verified Windows 10 RS1-22H2 (14393-19045) ImmersiveLauncher COM GUIDs
 // (matches Open-Shell StartMenuDLL.cpp:235-242 and ExplorerPatcher StartMenu.h:31-41).
@@ -61,6 +47,7 @@ using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
 
 UINT g_cmdMsg = 0;
 UINT g_winTapMsg = 0;
+UINT g_altTabMsg = 0;
 HMODULE g_selfModule = nullptr;
 
 SRWLOCK g_shmLock = SRWLOCK_INIT;
@@ -73,6 +60,7 @@ std::atomic<bool> g_gdiResolved{ false };
 
 std::atomic<LONG>      g_subclassCount{ 0 };
 std::atomic<ULONGLONG> g_lastWinTapMs{ 0 };
+std::atomic<ULONGLONG> g_lastAltTabMs{ 0 };
 std::atomic<bool>      g_selfPinned{ false };
 
 std::atomic<bool>            g_launcherHookInstalled{ false };
@@ -122,6 +110,9 @@ void ensureRegisteredMessages() {
     }
     if (g_winTapMsg == 0) {
         g_winTapMsg = RegisterWindowMessageW(kWinTapMsgName);
+    }
+    if (g_altTabMsg == 0) {
+        g_altTabMsg = RegisterWindowMessageW(kAltTabMsgName);
     }
 }
 
@@ -321,6 +312,68 @@ bool isSuppressActive() {
     return suppress;
 }
 
+bool isCustomAltTabActive() {
+    if (!ensureShmMapped()) return false;
+    bool active = false;
+    AcquireSRWLockShared(&g_shmLock);
+    if (g_shm) {
+        active = (g_shm->customAltTab != 0 && g_shm->unloadFlag == 0);
+    }
+    ReleaseSRWLockShared(&g_shmLock);
+    return active;
+}
+
+bool isShellAltTabTargetWindow(HWND hwnd) {
+    if (!hwnd) return true; // Thread-targeted hotkey / system command
+    wchar_t cls[64] = {};
+    int len = GetClassNameW(hwnd, cls, 63);
+    if (len <= 0) return false;
+    return wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+           wcscmp(cls, L"Progman") == 0 ||
+           wcscmp(cls, L"ApplicationManager_DesktopShellWindow") == 0 ||
+           wcscmp(cls, L"ForegroundStaging") == 0 ||
+           wcscmp(cls, L"MultitaskingViewFrame") == 0 ||
+           wcscmp(cls, L"TaskSwitcherWnd") == 0 ||
+           wcscmp(cls, L"TaskSwitcherOverlayWnd") == 0;
+}
+
+void postAltTabToHost(int delta, bool sticky, WORD sourceTag) {
+    ensureRegisteredMessages();
+    if (g_altTabMsg == 0) return;
+
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG prev = g_lastAltTabMs.load(std::memory_order_acquire);
+    if (prev != 0 && (now - prev) < kAltTabDebounceMs) {
+        return;
+    }
+    if (!g_lastAltTabMs.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    bool suppress = false;
+    DWORD hostPid = 0;
+    bool diag = false;
+    readShmState(suppress, hostPid, diag);
+
+    HWND host = FindWindowW(kHostMsgClass, nullptr);
+    if (!host) {
+        if (diag) {
+            logDiag(L"[WinLite++ Hook] Alt+Tab intercepted, but WinLitePPMsgWnd not found");
+        }
+        return;
+    }
+
+    if (hostPid != 0) {
+        // Explorer holds foreground permission from the shell hotkey; hand it off to WinLite++
+        // so the Alt+Tab drawer can take focus even when Task Manager or an admin window was active.
+        AllowSetForegroundWindow(hostPid);
+    }
+    PostMessageW(host, g_altTabMsg,
+                 static_cast<WPARAM>(delta),
+                 MAKELPARAM(sticky ? 1 : 0, sourceTag));
+}
+
 void postWinTapToHost(WPARAM sourceTag) {
     ensureRegisteredMessages();
     if (g_winTapMsg == 0) return;
@@ -398,6 +451,7 @@ void refreshShmIfStale() {
     if (hasShm && (unload != 0 || !isProcessAliveByPid(pid))) {
         releaseShm();
         g_lastWinTapMs.store(0, std::memory_order_release);
+        g_lastAltTabMs.store(0, std::memory_order_release);
     }
     ensureShmMapped();
 }
@@ -714,15 +768,39 @@ LRESULT CALLBACK TraySubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
 } // namespace
 
 // Layer 1 (Open-Shell / ExplorerPatcher style): intercept posted WM_SYSCOMMAND(SC_TASKLIST)
-// in Progman, Shell_TrayWnd, Shell_SecondaryTrayWnd, and ApplicationManager_DesktopShellWindow.
+// and Alt+Tab WM_HOTKEY / SC_NEXTWINDOW / SC_PREVWINDOW in Explorer's shell/multitasking
+// threads so WinLite++ handles Start & Alt+Tab even when an elevated window or Task Manager
+// has focus (where Medium-IL WH_KEYBOARD_LL is blocked by UIPI).
 extern "C" __declspec(dllexport) LRESULT CALLBACK WinLiteTaskbarGetMsgProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode == HC_ACTION && wp == PM_REMOVE && lp) {
         auto* msg = reinterpret_cast<MSG*>(lp);
-        if (msg->message == WM_SYSCOMMAND && (msg->wParam & 0xFFF0) == SC_TASKLIST) {
-            if (isHostAlive() && isSuppressActive()) {
-                logDiagFlagged(L"[WinLite++ Hook] Suppressed queued WH_GETMESSAGE WM_SYSCOMMAND(SC_TASKLIST)");
-                msg->message = WM_NULL;
-                postWinTapToHost(kTapSourceGetMsgTasklist);
+        if (msg->message == WM_SYSCOMMAND) {
+            const WPARAM cmd = msg->wParam & 0xFFF0;
+            if (cmd == SC_TASKLIST) {
+                if (isHostAlive() && isSuppressActive()) {
+                    logDiagFlagged(L"[WinLite++ Hook] Suppressed queued WH_GETMESSAGE WM_SYSCOMMAND(SC_TASKLIST)");
+                    msg->message = WM_NULL;
+                    postWinTapToHost(kTapSourceGetMsgTasklist);
+                }
+            } else if ((cmd == SC_NEXTWINDOW || cmd == SC_PREVWINDOW) &&
+                       isShellAltTabTargetWindow(msg->hwnd)) {
+                if (isHostAlive() && isCustomAltTabActive()) {
+                    logDiagFlagged(L"[WinLite++ Hook] Suppressed queued WH_GETMESSAGE WM_SYSCOMMAND(SC_NEXT/PREVWINDOW)");
+                    msg->message = WM_NULL;
+                    postAltTabToHost(cmd == SC_PREVWINDOW ? -1 : 1, false, kAltTabSourceSysCmd);
+                }
+            }
+        } else if (msg->message == WM_HOTKEY) {
+            const UINT mods = LOWORD(msg->lParam);
+            const UINT vk   = HIWORD(msg->lParam);
+            if (vk == VK_TAB && (mods & MOD_ALT) != 0 && (mods & MOD_WIN) == 0) {
+                if (isHostAlive() && isCustomAltTabActive()) {
+                    const bool shiftHeld = (mods & MOD_SHIFT) != 0;
+                    const bool ctrlHeld  = (mods & MOD_CONTROL) != 0;
+                    logDiagFlagged(L"[WinLite++ Hook] Suppressed queued WH_GETMESSAGE WM_HOTKEY(Alt+Tab)");
+                    msg->message = WM_NULL;
+                    postAltTabToHost(shiftHeld ? -1 : 1, ctrlHeld, kAltTabSourceHotKey);
+                }
             }
         }
     }

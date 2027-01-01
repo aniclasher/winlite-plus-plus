@@ -1,4 +1,5 @@
 #include "platform/power.hpp"
+#include "hook/taskbar_hook_ipc.hpp"
 
 #include <powrprof.h>
 #include <sddl.h>
@@ -157,17 +158,12 @@ void CALLBACK taskbarEventHookProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
 }
 
 constexpr wchar_t kHookDllName[]        = L"winlite-pp-hook.dll";
-constexpr wchar_t kHookShmName[]        = L"Local\\WinLitePP_TaskbarHook_Shm";
-constexpr wchar_t kHookAliveEventName[] = L"Local\\WinLitePP_TaskbarHook_Alive";
-constexpr wchar_t kHookCmdMsgName[]     = L"WinLitePP_TaskbarHookCmd";
 constexpr ULONGLONG kHookRetryCooldownMs = 3000;
 
-struct TaskbarHookShm {
-    volatile LONG suppressTaskbar;
-    volatile LONG unloadFlag;
-    volatile DWORD hostPid;
-    volatile LONG diagnosticsLog;
-};
+using hook_ipc::kAliveEventName;
+using hook_ipc::kHookCmdMsgName;
+using hook_ipc::kShmName;
+using hook_ipc::TaskbarHookShm;
 
 std::wstring getSiblingPath(const wchar_t* filename) {
     std::wstring exe = getCurrentExePath();
@@ -224,6 +220,21 @@ HookTargets collectHookTargets(DWORD explorerPid) {
 
     HWND hAppMgr = FindWindowW(L"ApplicationManager_DesktopShellWindow", nullptr);
     pushHookTargetIfExplorer(targets.allHookWindows, hAppMgr, explorerPid);
+
+    // Include Explorer's multitasking / staging UI threads (WH_GETMESSAGE only)
+    // so Alt+Tab WM_HOTKEY is intercepted regardless of which Explorer thread owns it.
+    static constexpr const wchar_t* kAltTabHookClasses[] = {
+        L"ForegroundStaging",
+        L"MultitaskingViewFrame",
+        L"TaskSwitcherWnd",
+        L"TaskSwitcherOverlayWnd",
+    };
+    for (const wchar_t* cls : kAltTabHookClasses) {
+        HWND hw = nullptr;
+        while ((hw = FindWindowExW(nullptr, hw, cls, nullptr)) != nullptr) {
+            pushHookTargetIfExplorer(targets.allHookWindows, hw, explorerPid);
+        }
+    }
 
     return targets;
 }
@@ -409,6 +420,16 @@ void PowerService::setHookDllEnabled(bool enabled) {
     }
 }
 
+void PowerService::setAltTabHookEnabled(bool enabled) {
+    if (altTabHookEnabled_ == enabled) return;
+    altTabHookEnabled_ = enabled;
+    if (hookShmPtr_) {
+        auto* shm = static_cast<TaskbarHookShm*>(hookShmPtr_);
+        InterlockedExchange(&shm->customAltTab, enabled ? 1 : 0);
+    }
+    diagLog(std::wstring(L"setAltTabHookEnabled=") + (enabled ? L"true" : L"false"));
+}
+
 void PowerService::setDiagnosticsLog(bool enabled) {
     diagnosticsLog_ = enabled;
     if (hookShmPtr_) {
@@ -522,7 +543,7 @@ bool PowerService::installExplorerHook() {
     if (!hookAliveEvent_) {
         DWORD err = 0;
         int tier = -1;
-        hookAliveEvent_ = createSharedEventWithFallback(kHookAliveEventName, &err, &tier);
+        hookAliveEvent_ = createSharedEventWithFallback(kAliveEventName, &err, &tier);
         diagLog(hookAliveEvent_
                     ? (L"CreateEventW OK (tier=" + std::to_wstring(tier) + L")")
                     : (L"CreateEventW FAILED err=" + std::to_wstring(err)));
@@ -531,7 +552,7 @@ bool PowerService::installExplorerHook() {
     if (!hookShm_) {
         DWORD err = 0;
         int tier = -1;
-        hookShm_ = createSharedMappingWithFallback(kHookShmName, sizeof(TaskbarHookShm), &err, &tier);
+        hookShm_ = createSharedMappingWithFallback(kShmName, sizeof(TaskbarHookShm), &err, &tier);
         if (hookShm_) {
             hookShmPtr_ = MapViewOfFile(hookShm_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TaskbarHookShm));
             diagLog(hookShmPtr_
@@ -553,6 +574,7 @@ bool PowerService::installExplorerHook() {
     InterlockedExchange(&shm->unloadFlag, 0);
     InterlockedExchange(&shm->suppressTaskbar, 1);
     InterlockedExchange(&shm->diagnosticsLog, diagnosticsLog_ ? 1 : 0);
+    InterlockedExchange(&shm->customAltTab, altTabHookEnabled_ ? 1 : 0);
 
     if (!hookDll_) {
         std::wstring dllPath = getSiblingPath(kHookDllName);
@@ -651,6 +673,7 @@ void PowerService::updateExplorerHookState(bool suppress) {
     InterlockedExchange(&shm->unloadFlag, 0);
     InterlockedExchange(&shm->suppressTaskbar, suppress ? 1 : 0);
     InterlockedExchange(&shm->diagnosticsLog, diagnosticsLog_ ? 1 : 0);
+    InterlockedExchange(&shm->customAltTab, altTabHookEnabled_ ? 1 : 0);
 
     if (hookCmdMsg_ != 0 && !trayHooks_.empty()) {
         for (HWND hw : collectTrayWindows()) {
@@ -665,6 +688,7 @@ void PowerService::removeExplorerHook(bool restoreVisible) {
     if (hookShmPtr_) {
         auto* shm = static_cast<TaskbarHookShm*>(hookShmPtr_);
         InterlockedExchange(&shm->suppressTaskbar, 0);
+        InterlockedExchange(&shm->customAltTab, 0);
         InterlockedExchange(&shm->unloadFlag, 1);
     }
 
@@ -845,6 +869,7 @@ void PowerService::enforceTaskbarHidden() {
             InterlockedExchange(&shm->suppressTaskbar, 1);
             InterlockedExchange(&shm->unloadFlag, 0);
             InterlockedExchange(&shm->diagnosticsLog, diagnosticsLog_ ? 1 : 0);
+            InterlockedExchange(&shm->customAltTab, altTabHookEnabled_ ? 1 : 0);
         }
     }
 
