@@ -161,9 +161,67 @@ constexpr wchar_t kHookDllName[]        = L"winlite-pp-hook.dll";
 constexpr ULONGLONG kHookRetryCooldownMs = 3000;
 
 using hook_ipc::kAliveEventName;
+using hook_ipc::kCmdReadTrayIcon;
 using hook_ipc::kHookCmdMsgName;
+using hook_ipc::kMaxTrayIconDim;
 using hook_ipc::kShmName;
+using hook_ipc::kTrayIconShmName;
+using hook_ipc::kTrayIconShmVersion;
+using hook_ipc::kTrayIconStatusOk;
+using hook_ipc::kTrayIconStatusPending;
 using hook_ipc::TaskbarHookShm;
+using hook_ipc::TrayIconShm;
+
+HICON createIconFromBgra(const uint8_t* bgra, int w, int h) {
+    if (!bgra || w <= 0 || h <= 0 || w > kMaxTrayIconDim || h > kMaxTrayIconDim) {
+        return nullptr;
+    }
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP hColor = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hColor || !bits) {
+        if (hColor) DeleteObject(hColor);
+        return nullptr;
+    }
+    const size_t byteCount = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    std::memcpy(bits, bgra, byteCount);
+
+    // 1bpp AND mask with WORD-aligned rows (bit=1 where alpha==0).
+    const int maskRowBytes = ((w + 15) / 16) * 2;
+    std::vector<uint8_t> mask(static_cast<size_t>(maskRowBytes) * static_cast<size_t>(h), 0);
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = mask.data() + static_cast<size_t>(y) * static_cast<size_t>(maskRowBytes);
+        const uint8_t* pxRow = bgra + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+        for (int x = 0; x < w; ++x) {
+            if (pxRow[x * 4 + 3] == 0) {
+                row[x >> 3] |= static_cast<uint8_t>(0x80u >> (x & 7));
+            }
+        }
+    }
+    HBITMAP hMask = CreateBitmap(w, h, 1, 1, mask.data());
+    if (!hMask) {
+        DeleteObject(hColor);
+        return nullptr;
+    }
+
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmColor = hColor;
+    ii.hbmMask = hMask;
+    HICON hIcon = CreateIconIndirect(&ii);
+
+    DeleteObject(hMask);
+    DeleteObject(hColor);
+    return hIcon;
+}
 
 std::wstring getSiblingPath(const wchar_t* filename) {
     std::wstring exe = getCurrentExePath();
@@ -285,19 +343,25 @@ HANDLE createSharedEventWithFallback(const wchar_t* name, DWORD* outErr, int* ou
     return nullptr;
 }
 
-HANDLE createSharedMappingWithFallback(const wchar_t* name, DWORD size, DWORD* outErr, int* outTier) {
-    static constexpr const wchar_t* kSddls[] = {
+HANDLE createSharedMappingWithFallback(const wchar_t* name, DWORD size, bool allowClientWrite, DWORD* outErr, int* outTier) {
+    static constexpr const wchar_t* kSddlsRead[] = {
         L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GR;;;IU)(A;;GR;;;AU)S:(ML;;NW;;;LW)",
         L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GR;;;IU)(A;;GR;;;AU)",
         nullptr
     };
+    static constexpr const wchar_t* kSddlsReadWrite[] = {
+        L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GRGW;;;AU)S:(ML;;NW;;;LW)",
+        L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GRGW;;;AU)",
+        nullptr
+    };
+    const auto* sddls = allowClientWrite ? kSddlsReadWrite : kSddlsRead;
     DWORD lastErr = 0;
     for (int i = 0; i < 3; ++i) {
         HANDLE h = nullptr;
-        if (kSddls[i]) {
+        if (sddls[i]) {
             SECURITY_ATTRIBUTES sa{};
             PSECURITY_DESCRIPTOR sd = nullptr;
-            if (!createSecurityDescriptor(kSddls[i], sa, sd)) {
+            if (!createSecurityDescriptor(sddls[i], sa, sd)) {
                 lastErr = GetLastError();
                 continue;
             }
@@ -552,7 +616,7 @@ bool PowerService::installExplorerHook() {
     if (!hookShm_) {
         DWORD err = 0;
         int tier = -1;
-        hookShm_ = createSharedMappingWithFallback(kShmName, sizeof(TaskbarHookShm), &err, &tier);
+        hookShm_ = createSharedMappingWithFallback(kShmName, sizeof(TaskbarHookShm), false, &err, &tier);
         if (hookShm_) {
             hookShmPtr_ = MapViewOfFile(hookShm_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TaskbarHookShm));
             diagLog(hookShmPtr_
@@ -726,6 +790,14 @@ void PowerService::removeExplorerHook(bool restoreVisible) {
     hookedTids_.clear();
     hookedExplorerPid_ = 0;
 
+    if (hookTrayIconShmPtr_) {
+        UnmapViewOfFile(hookTrayIconShmPtr_);
+        hookTrayIconShmPtr_ = nullptr;
+    }
+    if (hookTrayIconShm_) {
+        CloseHandle(hookTrayIconShm_);
+        hookTrayIconShm_ = nullptr;
+    }
     if (hookShmPtr_) {
         UnmapViewOfFile(hookShmPtr_);
         hookShmPtr_ = nullptr;
@@ -742,6 +814,70 @@ void PowerService::removeExplorerHook(bool restoreVisible) {
         FreeLibrary(hookDll_);
         hookDll_ = nullptr;
     }
+}
+
+HICON PowerService::readTrayIconBitmap(HWND toolbarHwnd, int32_t iBitmap) {
+    if (!hookDllEnabled_ || !isTaskbarHookActive() || hookCmdMsg_ == 0) return nullptr;
+    if (!toolbarHwnd || iBitmap < 0 || !IsWindow(toolbarHwnd)) return nullptr;
+
+    DWORD tbPid = 0;
+    GetWindowThreadProcessId(toolbarHwnd, &tbPid);
+    if (tbPid == 0 || tbPid != hookedExplorerPid_) return nullptr;
+
+    HWND shellTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!shellTray) return nullptr;
+    DWORD trayPid = 0;
+    GetWindowThreadProcessId(shellTray, &trayPid);
+    if (trayPid != hookedExplorerPid_) return nullptr;
+
+    if (!hookTrayIconShm_) {
+        DWORD err = 0;
+        int tier = -1;
+        hookTrayIconShm_ = createSharedMappingWithFallback(
+            kTrayIconShmName, sizeof(TrayIconShm), true, &err, &tier);
+        if (!hookTrayIconShm_) {
+            diagLog(L"CreateFileMappingW(TrayIcon) FAILED err=" + std::to_wstring(err));
+            return nullptr;
+        }
+        hookTrayIconShmPtr_ = MapViewOfFile(
+            hookTrayIconShm_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TrayIconShm));
+        if (!hookTrayIconShmPtr_) {
+            diagLog(L"MapViewOfFile(TrayIcon) FAILED err=" + std::to_wstring(GetLastError()));
+            CloseHandle(hookTrayIconShm_);
+            hookTrayIconShm_ = nullptr;
+            return nullptr;
+        }
+    }
+
+    auto* shm = static_cast<TrayIconShm*>(hookTrayIconShmPtr_);
+    LONG seq = ++trayIconSeq_;
+    if (seq <= 0) {
+        trayIconSeq_ = 1;
+        seq = 1;
+    }
+
+    shm->version = kTrayIconShmVersion;
+    shm->size = sizeof(TrayIconShm);
+    shm->toolbarHwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(toolbarHwnd));
+    shm->iBitmap = iBitmap;
+    shm->width = 0;
+    shm->height = 0;
+    InterlockedExchange(&shm->status, kTrayIconStatusPending);
+    InterlockedExchange(&shm->responseSeq, 0);
+    InterlockedExchange(&shm->requestSeq, seq);
+
+    DWORD_PTR res = 0;
+    LRESULT sent = SendMessageTimeoutW(shellTray, hookCmdMsg_, kCmdReadTrayIcon,
+                                       static_cast<LPARAM>(seq),
+                                       SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &res);
+    if (!sent) return nullptr;
+
+    if (InterlockedCompareExchange(&shm->responseSeq, 0, 0) != seq) return nullptr;
+    if (InterlockedCompareExchange(&shm->status, 0, 0) != kTrayIconStatusOk) return nullptr;
+
+    const int w = shm->width;
+    const int h = shm->height;
+    return createIconFromBgra(shm->bgra, w, h);
 }
 
 void PowerService::reinstallTaskbarHook() {

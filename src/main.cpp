@@ -3135,6 +3135,14 @@ void onMetricsTimer(ShellApp& app) {
         app.dirtyDrawer = true;
         app.animating = true;
     }
+    if (app.state.activeDrawer == DrawerId::Tray) {
+        auto nextTray = app.tray.enumerate();
+        if (app.tray.lastEnumerateChanged()) {
+            app.state.trayIcons = std::move(nextTray);
+            app.dirtyDrawer = true;
+            app.animating = true;
+        }
+    }
 }
 
 template <typename SetRevealFn>
@@ -4321,6 +4329,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     loadConfig(app.state.config);
     app.power.setHookDllEnabled(app.state.config.enableTaskbarHookDll);
     app.power.setDiagnosticsLog(app.state.config.diagnosticsLog);
+    app.tray.setHookIconReader([&app](HWND tb, int32_t iBitmap) -> HICON {
+        return app.power.readTrayIconBitmap(tb, iBitmap);
+    });
     if (app.state.config.hideTaskbar) {
         app.power.setTaskbarHidden(true);
         app.state.taskbarHidden = app.power.isTaskbarHidden();

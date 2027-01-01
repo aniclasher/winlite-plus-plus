@@ -40,10 +40,14 @@ struct IServiceProviderMin : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE QueryService(REFGUID guidService, REFIID riid, void** ppvObject) = 0;
 };
 
-using ShowStartViewFn = HRESULT(STDMETHODCALLTYPE*)(void* pThis, int method, int flags);
-using CreateRectRgnFn = HRGN(WINAPI*)(int, int, int, int);
-using DeleteObjectFn  = BOOL(WINAPI*)(HGDIOBJ);
-using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+using ShowStartViewFn      = HRESULT(STDMETHODCALLTYPE*)(void* pThis, int method, int flags);
+using CreateRectRgnFn      = HRGN(WINAPI*)(int, int, int, int);
+using DeleteObjectFn       = BOOL(WINAPI*)(HGDIOBJ);
+using CreateCompatibleDCFn = HDC(WINAPI*)(HDC);
+using DeleteDCFn           = BOOL(WINAPI*)(HDC);
+using GetObjectWFn         = int(WINAPI*)(HANDLE, int, LPVOID);
+using GetDIBitsFn          = int(WINAPI*)(HDC, HBITMAP, UINT, UINT, LPVOID, LPBITMAPINFO, UINT);
+using RtlGetVersionFn      = LONG(WINAPI*)(OSVERSIONINFOW*);
 
 UINT g_cmdMsg = 0;
 UINT g_winTapMsg = 0;
@@ -54,8 +58,12 @@ SRWLOCK g_shmLock = SRWLOCK_INIT;
 HANDLE g_shmHandle = nullptr;
 TaskbarHookShm* g_shm = nullptr;
 
-CreateRectRgnFn g_createRectRgn = nullptr;
-DeleteObjectFn  g_deleteObject  = nullptr;
+CreateRectRgnFn      g_createRectRgn      = nullptr;
+DeleteObjectFn       g_deleteObject       = nullptr;
+CreateCompatibleDCFn g_createCompatibleDC = nullptr;
+DeleteDCFn           g_deleteDC           = nullptr;
+GetObjectWFn         g_getObjectW         = nullptr;
+GetDIBitsFn          g_getDIBits          = nullptr;
 std::atomic<bool> g_gdiResolved{ false };
 
 std::atomic<LONG>      g_subclassCount{ 0 };
@@ -123,12 +131,199 @@ void ensureGdiProcs() {
         gdi = LoadLibraryW(L"gdi32.dll");
     }
     if (gdi) {
-        FARPROC pCreate = GetProcAddress(gdi, "CreateRectRgn");
-        FARPROC pDelete = GetProcAddress(gdi, "DeleteObject");
+        FARPROC pCreate      = GetProcAddress(gdi, "CreateRectRgn");
+        FARPROC pDelete      = GetProcAddress(gdi, "DeleteObject");
+        FARPROC pCreateDC    = GetProcAddress(gdi, "CreateCompatibleDC");
+        FARPROC pDeleteDC    = GetProcAddress(gdi, "DeleteDC");
+        FARPROC pGetObjectW  = GetProcAddress(gdi, "GetObjectW");
+        FARPROC pGetDIBits   = GetProcAddress(gdi, "GetDIBits");
         std::memcpy(&g_createRectRgn, &pCreate, sizeof(g_createRectRgn));
         std::memcpy(&g_deleteObject, &pDelete, sizeof(g_deleteObject));
+        std::memcpy(&g_createCompatibleDC, &pCreateDC, sizeof(g_createCompatibleDC));
+        std::memcpy(&g_deleteDC, &pDeleteDC, sizeof(g_deleteDC));
+        std::memcpy(&g_getObjectW, &pGetObjectW, sizeof(g_getObjectW));
+        std::memcpy(&g_getDIBits, &pGetDIBits, sizeof(g_getDIBits));
         g_gdiResolved.store(true, std::memory_order_release);
     }
+}
+
+bool isToolbarWindowInThisProcess(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return false;
+    wchar_t cls[64] = {};
+    int len = GetClassNameW(hwnd, cls, 63);
+    return len > 0 && wcscmp(cls, L"ToolbarWindow32") == 0;
+}
+
+bool extractIconToBgra(HICON hIcon, uint8_t* outBgra, int32_t& outW, int32_t& outH) {
+    outW = 0;
+    outH = 0;
+    if (!hIcon || !outBgra) return false;
+    ensureGdiProcs();
+    if (!g_createCompatibleDC || !g_deleteDC || !g_getObjectW || !g_getDIBits || !g_deleteObject) {
+        return false;
+    }
+
+    ICONINFO ii{};
+    if (!GetIconInfo(hIcon, &ii)) return false;
+
+    HDC memDc = g_createCompatibleDC(nullptr);
+    bool ok = false;
+
+    if (memDc) {
+        if (ii.hbmColor) {
+            BITMAP bm{};
+            if (g_getObjectW(ii.hbmColor, sizeof(bm), &bm) != 0 &&
+                bm.bmWidth > 0 && bm.bmHeight > 0 &&
+                bm.bmWidth <= kMaxTrayIconDim && bm.bmHeight <= kMaxTrayIconDim) {
+                const int w = bm.bmWidth;
+                const int h = bm.bmHeight;
+                const size_t byteCount = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = w;
+                bi.bmiHeader.biHeight = -h; // top-down
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+
+                if (g_getDIBits(memDc, ii.hbmColor, 0, static_cast<UINT>(h), outBgra, &bi, DIB_RGB_COLORS) > 0) {
+                    bool hasAlpha = false;
+                    const size_t pxCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+                    for (size_t i = 0; i < pxCount; ++i) {
+                        if (outBgra[i * 4 + 3] != 0) {
+                            hasAlpha = true;
+                            break;
+                        }
+                    }
+
+                    // Legacy non-alpha color icons store transparency in hbmMask (white = transparent).
+                    if (!hasAlpha && ii.hbmMask) {
+                        BITMAP maskBm{};
+                        if (g_getObjectW(ii.hbmMask, sizeof(maskBm), &maskBm) != 0 &&
+                            maskBm.bmWidth == w && maskBm.bmHeight >= h) {
+                            auto* maskBuf = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, byteCount));
+                            if (maskBuf) {
+                                if (g_getDIBits(memDc, ii.hbmMask, 0, static_cast<UINT>(h), maskBuf, &bi, DIB_RGB_COLORS) > 0) {
+                                    for (size_t i = 0; i < pxCount; ++i) {
+                                        outBgra[i * 4 + 3] = (maskBuf[i * 4] == 0) ? 0xFF : 0x00;
+                                    }
+                                }
+                                HeapFree(GetProcessHeap(), 0, maskBuf);
+                            }
+                        }
+                    }
+
+                    outW = w;
+                    outH = h;
+                    ok = true;
+                }
+            }
+        } else if (ii.hbmMask) {
+            // Monochrome icon: top half is AND mask, bottom half is XOR mask.
+            BITMAP bm{};
+            if (g_getObjectW(ii.hbmMask, sizeof(bm), &bm) != 0 &&
+                bm.bmWidth > 0 && bm.bmHeight >= 2 && (bm.bmHeight % 2) == 0) {
+                const int w = bm.bmWidth;
+                const int h = bm.bmHeight / 2;
+                if (w <= kMaxTrayIconDim && h <= kMaxTrayIconDim) {
+                    const size_t fullBytes = static_cast<size_t>(w) * static_cast<size_t>(bm.bmHeight) * 4u;
+                    auto* maskBuf = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, fullBytes));
+                    if (maskBuf) {
+                        BITMAPINFO bi{};
+                        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                        bi.bmiHeader.biWidth = w;
+                        bi.bmiHeader.biHeight = -bm.bmHeight; // top-down
+                        bi.bmiHeader.biPlanes = 1;
+                        bi.bmiHeader.biBitCount = 32;
+                        bi.bmiHeader.biCompression = BI_RGB;
+
+                        if (g_getDIBits(memDc, ii.hbmMask, 0, static_cast<UINT>(bm.bmHeight),
+                                        maskBuf, &bi, DIB_RGB_COLORS) > 0) {
+                            const size_t pxCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+                            const uint8_t* andPx = maskBuf;
+                            const uint8_t* xorPx = maskBuf + pxCount * 4u;
+                            for (size_t i = 0; i < pxCount; ++i) {
+                                const bool andBit = (andPx[i * 4] != 0);
+                                const bool xorBit = (xorPx[i * 4] != 0);
+                                uint8_t* dst = outBgra + i * 4u;
+                                if (!andBit && !xorBit) {
+                                    dst[0] = dst[1] = dst[2] = 0; dst[3] = 255;
+                                } else if (!andBit && xorBit) {
+                                    dst[0] = dst[1] = dst[2] = 255; dst[3] = 255;
+                                } else {
+                                    dst[0] = dst[1] = dst[2] = 0; dst[3] = 0;
+                                }
+                            }
+                            outW = w;
+                            outH = h;
+                            ok = true;
+                        }
+                        HeapFree(GetProcessHeap(), 0, maskBuf);
+                    }
+                }
+            }
+        }
+        g_deleteDC(memDc);
+    }
+
+    if (ii.hbmColor) g_deleteObject(ii.hbmColor);
+    if (ii.hbmMask) g_deleteObject(ii.hbmMask);
+    return ok;
+}
+
+bool isHostAlive();
+
+void handleReadTrayIcon(LPARAM reqSeqParam) {
+    if (!isHostAlive()) return;
+    const LONG seq = static_cast<LONG>(reqSeqParam);
+    if (seq <= 0) return;
+
+    // Open/map per request so host restarts never leave stale mappings in Explorer.
+    HANDLE hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, kTrayIconShmName);
+    if (!hMap) return;
+
+    auto* shm = static_cast<TrayIconShm*>(
+        MapViewOfFile(hMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(TrayIconShm)));
+    if (!shm) {
+        CloseHandle(hMap);
+        return;
+    }
+
+    bool ok = false;
+    if (shm->version == kTrayIconShmVersion &&
+        shm->size == sizeof(TrayIconShm) &&
+        InterlockedCompareExchange(&shm->requestSeq, 0, 0) == seq) {
+        HWND tb = reinterpret_cast<HWND>(static_cast<uintptr_t>(shm->toolbarHwnd));
+        const int32_t iBitmap = shm->iBitmap;
+        if (iBitmap >= 0 && isToolbarWindowInThisProcess(tb)) {
+            auto himl = reinterpret_cast<HIMAGELIST>(SendMessageW(tb, TB_GETIMAGELIST, 0, 0));
+            if (himl) {
+                const int count = ImageList_GetImageCount(himl);
+                if (iBitmap < count) {
+                    HICON hIcon = ImageList_GetIcon(himl, iBitmap, ILD_TRANSPARENT);
+                    if (hIcon) {
+                        int32_t w = 0;
+                        int32_t h = 0;
+                        if (extractIconToBgra(hIcon, shm->bgra, w, h)) {
+                            shm->width = w;
+                            shm->height = h;
+                            ok = true;
+                        }
+                        DestroyIcon(hIcon);
+                    }
+                }
+            }
+        }
+        InterlockedExchange(&shm->status, ok ? kTrayIconStatusOk : kTrayIconStatusError);
+        InterlockedExchange(&shm->responseSeq, seq);
+    }
+
+    UnmapViewOfFile(shm);
+    CloseHandle(hMap);
 }
 
 bool isPrimaryTrayWindow(HWND hwnd) {
@@ -656,6 +851,9 @@ LRESULT CALLBACK TraySubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             }
             return 0;
         }
+        if (wp == kCmdReadTrayIcon) {
+            return 0;
+        }
     }
 
     if (msg == WM_NCDESTROY) {
@@ -840,6 +1038,8 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK WinLiteTaskbarCallWndProc(int 
                     if (cwp->lParam != 0) {
                         ShowWindow(cwp->hwnd, SW_SHOWNOACTIVATE);
                     }
+                } else if (cwp->wParam == kCmdReadTrayIcon && isPrimaryTrayWindow(cwp->hwnd)) {
+                    handleReadTrayIcon(cwp->lParam);
                 }
             } else if (isProgmanWindow(cwp->hwnd)) {
                 if (cwp->wParam == 1) {

@@ -2,6 +2,8 @@
 
 #include "common.hpp"
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -30,6 +32,12 @@ public:
     // Dispatches left (0), right (1), or double (2) click to a tray icon owner window
     // so apps display their REAL native popup/context menus at screenPt.
     static bool sendClick(HWND hwnd, UINT uid, UINT callbackMsg, int button, POINT screenPt);
+
+    // Optional callback used when TRAYDATA::hIcon has already been destroyed by the
+    // owning app (e.g. Explorer HIMAGELIST extraction via winlite-pp-hook.dll).
+    // Callback must return an owned HICON (TrayService will DestroyIcon it) or nullptr.
+    using HookIconReader = std::function<HICON(HWND toolbarHwnd, int32_t iBitmap)>;
+    void setHookIconReader(HookIconReader reader);
 
     // Frees all cached HICON handles.
     void shutdown();

@@ -49,6 +49,11 @@ public:
     void setDiagnosticsLog(bool enabled);
     bool isDiagnosticsLogEnabled() const noexcept { return diagnosticsLog_; }
 
+    // Extracts a single tray icon bitmap from Explorer's ToolbarWindow32 HIMAGELIST
+    // via winlite-pp-hook.dll (used when TRAYDATA::hIcon has already been destroyed).
+    // Returns an owned HICON (caller must DestroyIcon) on success, or nullptr if unavailable.
+    HICON readTrayIconBitmap(HWND toolbarHwnd, int32_t iBitmap);
+
     // Relaunches current executable with UAC "runas" verb (admin-window parity).
     static bool restartElevated();
 
@@ -91,6 +96,9 @@ private:
     HMODULE hookDll_ = nullptr;
     HANDLE hookShm_ = nullptr;
     void* hookShmPtr_ = nullptr;
+    HANDLE hookTrayIconShm_ = nullptr;
+    void* hookTrayIconShmPtr_ = nullptr;
+    LONG trayIconSeq_ = 0;
     HANDLE hookAliveEvent_ = nullptr;
     UINT hookCmdMsg_ = 0;
     std::vector<HHOOK> trayHooks_;

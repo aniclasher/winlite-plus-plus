@@ -194,6 +194,7 @@ struct TrayService::Impl {
     std::unordered_map<TrayIconKey, CachedIcon, TrayIconKeyHash> iconCache;
     std::unordered_map<std::wstring, HICON> exeIconCache;
     std::vector<SnapshotEntry> lastSnapshot;
+    TrayService::HookIconReader hookIconReader;
     DWORD lastExplorerPid = 0;
     bool lastChanged = true;
 
@@ -224,43 +225,49 @@ struct TrayService::Impl {
         return nullptr;
     }
 
-    HICON cacheOrCopyIcon(HWND hwnd, UINT uid, HICON rawIcon, const std::wstring& exePath,
+    HICON cacheOrCopyIcon(HWND hwnd, UINT uid, HICON rawIcon,
+                          HWND toolbarHwnd, int32_t iBitmap,
+                          const std::wstring& exePath,
                           HDC memDc, std::vector<uint8_t>& hashScratch) {
         TrayIconKey key{ hwnd, uid };
         auto it = iconCache.find(key);
 
-        if (rawIcon) {
-            // Always copy the live icon BEFORE destroying any previous copy so Windows'
-            // USER handle uniqueness counter guarantees a distinct HICON value for
-            // downstream D2D bitmap caches when pixel contents change.
-            HICON copied = CopyIcon(rawIcon);
-            if (copied) {
-                IconFingerprint fp = computeIconFingerprint(copied, memDc, hashScratch);
-                if (it != iconCache.end() && it->second.ownedIcon) {
-                    it->second.missingStrikes = 0;
-                    const bool unchanged = (fp.valid && it->second.fingerprint.valid)
-                        ? (fp == it->second.fingerprint)
-                        : (rawIcon == it->second.lastRawIcon);
-                    if (unchanged) {
-                        DestroyIcon(copied);
-                        it->second.lastRawIcon = rawIcon;
-                        return it->second.ownedIcon;
-                    }
-                    DestroyIcon(it->second.ownedIcon);
-                    it->second.ownedIcon = copied;
-                    it->second.lastRawIcon = rawIcon;
-                    it->second.fingerprint = fp;
-                    return copied;
-                }
+        // Always obtain a fresh icon copy BEFORE destroying any previous copy so Windows'
+        // USER handle uniqueness counter guarantees a distinct HICON value for
+        // downstream D2D bitmap caches when pixel contents change.
+        HICON copied = rawIcon ? CopyIcon(rawIcon) : nullptr;
+        bool fromHook = false;
+        if (!copied && hookIconReader && toolbarHwnd && iBitmap >= 0) {
+            copied = hookIconReader(toolbarHwnd, iBitmap);
+            fromHook = (copied != nullptr);
+        }
 
-                CachedIcon entry;
-                entry.ownedIcon = copied;
-                entry.lastRawIcon = rawIcon;
-                entry.fingerprint = fp;
-                entry.missingStrikes = 0;
-                iconCache[key] = entry;
+        if (copied) {
+            IconFingerprint fp = computeIconFingerprint(copied, memDc, hashScratch);
+            if (it != iconCache.end() && it->second.ownedIcon) {
+                it->second.missingStrikes = 0;
+                const bool unchanged = (fp.valid && it->second.fingerprint.valid)
+                    ? (fp == it->second.fingerprint)
+                    : (!fromHook && rawIcon == it->second.lastRawIcon);
+                if (unchanged) {
+                    DestroyIcon(copied);
+                    if (rawIcon) it->second.lastRawIcon = rawIcon;
+                    return it->second.ownedIcon;
+                }
+                DestroyIcon(it->second.ownedIcon);
+                it->second.ownedIcon = copied;
+                it->second.lastRawIcon = rawIcon;
+                it->second.fingerprint = fp;
                 return copied;
             }
+
+            CachedIcon entry;
+            entry.ownedIcon = copied;
+            entry.lastRawIcon = rawIcon;
+            entry.fingerprint = fp;
+            entry.missingStrikes = 0;
+            iconCache[key] = entry;
+            return copied;
         }
 
         // Preserve last known good icon on transient CopyIcon failure or null hIcon.
@@ -371,7 +378,8 @@ struct TrayService::Impl {
             }
 
             HICON rawIcon = reinterpret_cast<HICON>(static_cast<uintptr_t>(td.hIcon));
-            HICON icon = cacheOrCopyIcon(iconHwnd, td.uID, rawIcon, exePath, memDc, hashScratch);
+            HICON icon = cacheOrCopyIcon(iconHwnd, td.uID, rawIcon, toolbar, tb.iBitmap,
+                                         exePath, memDc, hashScratch);
 
             TrayIconItem item;
             item.hwnd = iconHwnd;
@@ -491,6 +499,12 @@ bool TrayService::sendClick(HWND hwnd, UINT uid, UINT callbackMsg, int button, P
         PostMessageW(hwnd, callbackMsg, static_cast<WPARAM>(uid), WM_LBUTTONUP);
     }
     return true;
+}
+
+void TrayService::setHookIconReader(HookIconReader reader) {
+    if (impl_) {
+        impl_->hookIconReader = std::move(reader);
+    }
 }
 
 void TrayService::shutdown() {
