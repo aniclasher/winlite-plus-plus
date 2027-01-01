@@ -78,7 +78,7 @@ private:
         PlayPause,
         Next,
         ProgressBar,
-        WeatherCard, // Bottom-left slot: Weather card (opt-in) or Device Status card (default)
+        WeatherCard, // Bottom-left slot: Weather card (opt-in) or Animated ambient card (default)
     };
 
     struct DashLayout {
@@ -100,7 +100,10 @@ private:
     void renderHeader(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
     void renderMediaCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
     void renderWeatherCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
-    void renderDeviceStatusCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
+    void renderAmbientCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
+    void renderAmbientCelestia(RenderCtx& ctx, const Rect& wc, const Palette& p, bool darkMode);
+    void renderAmbientAscii(RenderCtx& ctx, const Rect& wc, const Palette& p, bool darkMode);
+    void renderAmbientOrbit(RenderCtx& ctx, const Rect& wc, const Palette& p, bool darkMode);
     void renderCalendarCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
     void renderGaugesCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
     void drawRingGauge(RenderCtx& ctx, float cx, float cy, float radius, float strokeW,
@@ -132,6 +135,9 @@ private:
     LocalTween weatherHoverT_{};
     float refreshSpinDeg_ = 0.0f;
     float eqPhase_ = 0.0f;
+    float ambientTime_ = 0.0f;
+    float modeFlashT_ = 0.0f;
+    int ambientMode_ = 0; // 0 = Celestia, 1 = ASCII, 2 = Orbit
 
     // Cached date strings
     int cachedDay_ = -1;

@@ -288,7 +288,7 @@ void DashboardModule::computeLayout(DashLayout& out) const {
     const float contentH = kHeight - contentY - 16.0f; // 208
     const float gap = 12.0f;
 
-    // Left column (248px): Media (114px) + Weather / Device Status (82px)
+    // Left column (248px): Media (114px) + Weather / Ambient art (82px)
     const float colLeftW = 248.0f;
     const float mediaH = 114.0f;
     out.mediaCard = { padX, contentY, colLeftW, mediaH };
@@ -458,6 +458,17 @@ bool DashboardModule::update(float dt, const AppState& state) {
             eqPhase_ = std::fmod(eqPhase_ + dt * 4.8f, 6.2831853f * 4.0f);
             animating = true;
         }
+
+        if (!state.config.showWeather) {
+            ambientTime_ += dt;
+            if (ambientTime_ > 3600.0f) {
+                ambientTime_ = std::fmod(ambientTime_, 3600.0f);
+            }
+            if (modeFlashT_ > 0.001f) {
+                modeFlashT_ = std::max(0.0f, modeFlashT_ - dt * 2.8f);
+            }
+            animating = true;
+        }
     }
 
     return animating;
@@ -496,7 +507,7 @@ void DashboardModule::render(RenderCtx& ctx, const AppState& state) {
     if (state.config.showWeather) {
         renderWeatherCard(ctx, state, lay_);
     } else {
-        renderDeviceStatusCard(ctx, state, lay_);
+        renderAmbientCard(ctx, state, lay_);
     }
     renderCalendarCard(ctx, state, lay_);
     renderGaugesCard(ctx, state, lay_);
@@ -723,86 +734,409 @@ void DashboardModule::renderWeatherCard(RenderCtx& ctx, const AppState& state, c
     }
 }
 
-void DashboardModule::renderDeviceStatusCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay) {
+void DashboardModule::renderAmbientCelestia(RenderCtx& ctx, const Rect& wc,
+                                            const Palette& p, bool darkMode) {
+    constexpr float kTwoPi = 6.2831853f;
+    const float t = ambientTime_;
+
+    // Rich velvety atmospheric vertical gradient backdrop
+    const Color topSky = darkMode
+        ? Color::lerp(p.surfaceContainerLowest, p.primaryContainer, 0.28f)
+        : Color::lerp(p.surfaceContainerLow, p.primaryContainer, 0.42f);
+    const Color botSky = darkMode
+        ? Color::lerp(p.surfaceContainerLowest, p.tertiary, 0.14f)
+        : Color::lerp(p.surfaceContainer, Color::lerp(p.primaryContainer, p.tertiary, 0.35f), 0.32f);
+    ctx.fillVerticalGradientRect(wc, topSky, botSky);
+
+    // Soft drifting radial nebula glow (zero hard edges!)
+    ctx.fillRadialGlow(wc.x + 56.0f + std::sin(t * 0.35f) * 8.0f,
+                       wc.y + 28.0f + std::cos(t * 0.28f) * 4.0f,
+                       76.0f, p.primary.withAlpha(darkMode ? 0.26f : 0.20f), p.primary.withAlpha(0.0f));
+    ctx.fillRadialGlow(wc.x + 190.0f + std::cos(t * 0.25f) * 14.0f,
+                       wc.y + 22.0f + std::sin(t * 0.31f) * 5.0f,
+                       84.0f, p.tertiary.withAlpha(darkMode ? 0.22f : 0.16f), p.tertiary.withAlpha(0.0f));
+    ctx.fillRadialGlow(wc.x + 128.0f + std::sin(t * 0.22f + 1.2f) * 18.0f,
+                       wc.y + 66.0f,
+                       88.0f, p.secondary.withAlpha(darkMode ? 0.18f : 0.14f), p.secondary.withAlpha(0.0f));
+
+    // Deterministic twinkling starfield
+    struct Star { float x, y, r, phase, speed; bool sparkle; };
+    static constexpr Star kStars[16] = {
+        {  20.0f, 14.0f, 0.9f, 0.4f, 1.5f, false },
+        {  34.0f, 44.0f, 0.8f, 1.8f, 1.2f, false },
+        {  82.0f, 13.0f, 1.0f, 2.5f, 1.9f, false },
+        {  98.0f, 28.0f, 0.8f, 0.9f, 1.3f, false },
+        { 118.0f, 11.0f, 1.3f, 3.1f, 1.7f, true  },
+        { 139.0f, 24.0f, 0.8f, 4.2f, 1.4f, false },
+        { 156.0f, 15.0f, 1.0f, 5.1f, 2.1f, false },
+        { 176.0f, 31.0f, 0.9f, 1.2f, 1.6f, false },
+        { 196.0f, 12.0f, 1.4f, 0.1f, 1.8f, true  },
+        { 214.0f, 26.0f, 0.9f, 2.8f, 1.5f, false },
+        { 232.0f, 16.0f, 0.8f, 4.7f, 2.0f, false },
+        { 226.0f, 38.0f, 0.8f, 3.6f, 1.1f, false },
+        {  72.0f, 38.0f, 0.7f, 5.5f, 1.4f, false },
+        { 148.0f, 39.0f, 0.7f, 2.1f, 1.3f, false },
+        {  14.0f, 34.0f, 0.7f, 1.5f, 1.7f, false },
+        { 186.0f, 42.0f, 0.7f, 4.0f, 1.2f, false },
+    };
+
+    const Color starCol = darkMode ? Color::lerp(p.onSurface, p.tertiary, 0.35f)
+                                   : Color::lerp(p.primary, p.tertiary, 0.4f);
+    for (const auto& s : kStars) {
+        const float tw = 0.35f + 0.65f * (0.5f + 0.5f * std::sin(t * s.speed + s.phase));
+        const float sx = wc.x + s.x;
+        const float sy = wc.y + s.y;
+        ctx.fillCircle(sx, sy, s.r * (0.85f + 0.3f * tw), starCol.withAlpha(0.28f + 0.62f * tw));
+        if (s.sparkle && tw > 0.5f) {
+            const float arm = 3.2f * tw;
+            ctx.fillLine({ sx - arm, sy }, { sx + arm, sy }, 0.9f, starCol.withAlpha(0.55f * tw));
+            ctx.fillLine({ sx, sy - arm }, { sx, sy + arm }, 0.9f, starCol.withAlpha(0.55f * tw));
+        }
+    }
+
+    // Subtle periodic shooting star across the upper sky
+    const float shootCycle = std::fmod(t, 6.8f);
+    if (shootCycle < 0.85f) {
+        const float u = shootCycle / 0.85f;
+        const float ease = 1.0f - (1.0f - u) * (1.0f - u);
+        const float hx = wc.x + 122.0f + ease * 118.0f;
+        const float hy = wc.y + 8.0f + ease * 26.0f;
+        const float alpha = std::sin(u * 3.14159265f);
+        ctx.fillLine({ hx - 26.0f, hy - 5.7f }, { hx, hy }, 1.2f,
+                     p.tertiary.withAlpha(0.45f * alpha));
+        ctx.fillCircle(hx, hy, 1.5f, starCol.withAlpha(0.9f * alpha));
+    }
+
+    // Signature ringed celestial orb (upper-left focal point)
+    const float px = wc.x + 54.0f;
+    const float py = wc.y + 29.0f + std::sin(t * 0.8f) * 1.6f;
+    const float pulse = 0.5f + 0.5f * std::sin(t * 1.4f);
+    ctx.fillRadialGlow(px, py, 28.0f + pulse * 5.0f,
+                       p.primary.withAlpha(0.32f), p.primary.withAlpha(0.0f));
+
+    // Tilted back orbital ring
+    const float ringRx = 18.5f;
+    const float ringRy = 5.8f;
+    const float tilt = -0.36f;
+    const float cosT = std::cos(tilt);
+    const float sinT = std::sin(tilt);
+    auto ringPt = [&](float ang) -> Vec2 {
+        const float lx = std::cos(ang) * ringRx;
+        const float ly = std::sin(ang) * ringRy;
+        return { px + lx * cosT - ly * sinT, py + lx * sinT + ly * cosT };
+    };
+    Vec2 backArc[17];
+    for (int i = 0; i <= 16; ++i) {
+        backArc[i] = ringPt(3.14159265f + static_cast<float>(i) * (3.14159265f / 16.0f));
+    }
+    ctx.strokePolyline(backArc, 17, 1.4f, p.tertiary.withAlpha(0.32f));
+
+    // Planet body with soft lit crescent highlight
+    const Color orbBase = Color::lerp(p.primary, p.secondary, 0.25f);
+    ctx.fillCircle(px, py, 8.8f, orbBase);
+    ctx.fillRadialGlow(px - 2.6f, py - 2.8f, 6.2f,
+                       Color::lerp(orbBase, darkMode ? p.onSurface : Color{ 1, 1, 1, 1 }, 0.55f).withAlpha(0.75f),
+                       orbBase.withAlpha(0.0f));
+
+    // Front orbital ring arc (smooth polyline, zero joint beading)
+    Vec2 frontArc[17];
+    for (int i = 0; i <= 16; ++i) {
+        frontArc[i] = ringPt(static_cast<float>(i) * (3.14159265f / 16.0f));
+    }
+    ctx.strokePolyline(frontArc, 17, 1.55f, p.tertiary.withAlpha(0.90f));
+
+    // Orbiting moon dot
+    const float moonAng = std::fmod(t * 1.15f, kTwoPi);
+    const Vec2 mp = ringPt(moonAng);
+    const bool moonFront = std::sin(moonAng) >= 0.0f;
+    if (moonFront || std::hypot(mp.x - px, mp.y - py) > 9.4f) {
+        ctx.fillCircle(mp.x, mp.y, moonFront ? 2.2f : 1.7f,
+                       Color::lerp(p.onSurface, p.tertiary, 0.4f).withAlpha(moonFront ? 0.95f : 0.6f));
+    }
+
+    // 3 flowing harmonic aurora silk waves sweeping across the lower canvas
+    struct WaveDef {
+        float baseY, amp1, freq1, speed1, amp2, freq2, speed2, phase;
+        float fillAlpha, crestAlpha;
+        int colIdx;
+    };
+    static constexpr WaveDef kWaves[3] = {
+        { 51.0f, 8.5f, 0.024f, 0.85f, 3.8f, 0.052f, -1.25f, 0.0f, 0.20f, 0.68f, 2 },
+        { 59.0f, 7.2f, 0.030f, -1.05f, 3.2f, 0.060f, 0.90f, 1.9f, 0.24f, 0.78f, 1 },
+        { 67.0f, 5.5f, 0.036f, 1.35f, 2.4f, 0.072f, -1.45f, 3.4f, 0.28f, 0.92f, 0 },
+    };
+
+    const Color waveCols[3] = { p.primary, p.secondary, p.tertiary };
+    static constexpr int kPts = 49;
+    Vec2 ridge[kPts];
+    const float step = wc.w / static_cast<float>(kPts - 1);
+    for (const auto& w : kWaves) {
+        const Color col = waveCols[w.colIdx];
+        const Color crest = Color::lerp(col, darkMode ? p.onSurface : Color{ 1, 1, 1, 1 }, 0.38f);
+        for (int i = 0; i < kPts; ++i) {
+            const float lx = static_cast<float>(i) * step;
+            const float wy = wc.y + w.baseY
+                           + std::sin(lx * w.freq1 + t * w.speed1 + w.phase) * w.amp1
+                           + std::sin(lx * w.freq2 + t * w.speed2 + w.phase * 1.7f) * w.amp2;
+            ridge[i] = { wc.x + lx, wy };
+        }
+
+        // True smooth GPU-filled linear gradient wave (zero seams or vertical stripes)
+        ctx.fillWaveArea(ridge, kPts, wc.bottom() + 2.0f,
+                         col.withAlpha(w.fillAlpha * 1.4f),
+                         col.withAlpha(0.02f));
+
+        // Continuous silky outer glow + razor-smooth luminous crest (zero joint beading!)
+        ctx.strokePolyline(ridge, kPts, 4.0f, col.withAlpha(w.crestAlpha * 0.22f));
+        ctx.strokePolyline(ridge, kPts, 1.5f, crest.withAlpha(w.crestAlpha));
+    }
+}
+
+void DashboardModule::renderAmbientAscii(RenderCtx& ctx, const Rect& wc,
+                                         const Palette& p, bool darkMode) {
+    const float t = ambientTime_;
+
+    // Recessed terminal-inspired surface
+    const Color bg = darkMode
+        ? Color::lerp(p.surfaceContainerLow, Color{ 0.02f, 0.03f, 0.06f, 1.0f }, 0.68f)
+        : Color::lerp(p.surfaceContainerLow, p.surfaceContainerHighest, 0.35f);
+    ctx.fillRect(wc, bg);
+
+    // Soft radial ambient glows behind moon & horizon (zero hard edges)
+    ctx.fillRadialGlow(wc.x + 188.0f, wc.y + 24.0f, 66.0f,
+                       p.tertiary.withAlpha(darkMode ? 0.22f : 0.16f), p.tertiary.withAlpha(0.0f));
+    ctx.fillRadialGlow(wc.x + 86.0f, wc.y + 68.0f, 82.0f,
+                       p.primary.withAlpha(darkMode ? 0.20f : 0.14f), p.primary.withAlpha(0.0f));
+
+    // Ultra-subtle horizontal scanlines
+    const Color scanCol = (darkMode ? Color{ 1, 1, 1, 1 } : Color{ 0, 0, 0, 1 }).withAlpha(0.025f);
+    for (float y = wc.y + 2.0f; y < wc.bottom(); y += 3.0f) {
+        ctx.fillRect({ wc.x, y, wc.w, 1.0f }, scanCol);
+    }
+
+    // Build 6 clean rows of 34-char animated ASCII landscape + moon + twinkling stars + ocean
+    static constexpr int kCols = 34;
+    auto blankRow = []() -> std::wstring { return std::wstring(kCols, L' '); };
+
+    std::wstring r0 = blankRow();
+    std::wstring r1 = blankRow();
+    std::wstring r2 = blankRow();
+    std::wstring r3 = blankRow();
+    std::wstring r4 = blankRow();
+    std::wstring r5 = blankRow();
+
+    // Twinkling stars
+    static constexpr wchar_t kStarFrames[4] = { L' ', L'.', L'+', L'*' };
+    struct AsciiStar { int row, col; float speed, phase; };
+    static constexpr AsciiStar kAS[11] = {
+        { 0,  3, 1.3f, 0.2f }, { 0,  9, 1.8f, 1.4f }, { 0, 16, 1.1f, 3.0f },
+        { 0, 30, 1.5f, 4.1f }, { 1,  5, 1.6f, 2.2f }, { 1, 13, 1.2f, 0.8f },
+        { 1, 20, 1.9f, 3.7f }, { 1, 32, 1.4f, 5.0f }, { 2,  2, 1.7f, 1.1f },
+        { 2, 15, 1.3f, 4.6f }, { 2, 31, 1.2f, 2.6f },
+    };
+    std::wstring* skyRows[3] = { &r0, &r1, &r2 };
+    for (const auto& s : kAS) {
+        const float v = 0.5f + 0.5f * std::sin(t * s.speed + s.phase);
+        const int idx = std::clamp(static_cast<int>(v * 4.0f), 0, 3);
+        (*skyRows[s.row])[s.col] = kStarFrames[idx];
+    }
+
+    // Drifting ASCII crescent moon / ringed orb
+    const int moonOffset = static_cast<int>(std::round(std::sin(t * 0.45f) * 1.0f));
+    const int mc = 24 + moonOffset;
+    auto putStr = [&](std::wstring& row, int start, const wchar_t* s) {
+        for (int i = 0; s[i] != L'\0'; ++i) {
+            const int c = start + i;
+            if (c >= 0 && c < kCols) row[c] = s[i];
+        }
+    };
+    putStr(r0, mc, L".-.");
+    putStr(r1, mc - 1, L"-(o)-");
+    putStr(r2, mc, L"`-'");
+
+    // Subtle periodic comet gliding across row 0 (passes cleanly behind planet)
+    const float cometCycle = std::fmod(t * 6.5f, 62.0f);
+    if (cometCycle < kCols - 2) {
+        const int cx = static_cast<int>(cometCycle);
+        if (cx >= 2 && r0[cx - 2] == L' ') r0[cx - 2] = L'-';
+        if (cx >= 1 && r0[cx - 1] == L' ') r0[cx - 1] = L'=';
+        if (r0[cx] == L' ') r0[cx] = L'*';
+    }
+
+    // Stylized alpine mountain silhouette on rows 2–3 (exact aligned slopes)
+    //        0123456789012345678901234567890123
+    const wchar_t* mtn2 = L"    /\\        /\\                  ";
+    const wchar_t* mtn3 = L"  _/  \\  /\\  /  \\   /\\____/\\      ";
+    for (int i = 0; i < kCols; ++i) {
+        if (mtn2[i] != L' ' && mtn2[i] != L'\0') r2[i] = mtn2[i];
+        if (mtn3[i] != L' ' && mtn3[i] != L'\0') r3[i] = mtn3[i];
+    }
+
+    // Animated rolling ASCII ocean waves on rows 4–5
+    static constexpr wchar_t kWaveChars[5] = { L'~', L'~', L'-', L'\u2248', L'=' };
+    for (int i = 0; i < kCols; ++i) {
+        const float w4 = 0.5f + 0.5f * std::sin(static_cast<float>(i) * 0.42f - t * 2.4f);
+        const float w5 = 0.5f + 0.5f * std::sin(static_cast<float>(i) * 0.34f + t * 1.9f + 1.4f);
+        r4[i] = (w4 > 0.72f) ? L'\u2248' : (w4 > 0.35f ? L'~' : L'-');
+        r5[i] = kWaveChars[std::clamp(static_cast<int>(w5 * 5.0f), 0, 4)];
+    }
+
+    // Exact monospace box centered in card with HAlign::Left so DirectWrite never shifts rows!
+    const Vec2 gridSz = ctx.measureText(std::wstring(kCols, L'M'), 10.2f, FontWeight::Medium, FontFamily::Mono);
+    const float gridW = std::min(wc.w - 16.0f, gridSz.x + 2.0f);
+    const float gridX = wc.x + (wc.w - gridW) * 0.5f;
+    const float lineH = 11.2f;
+    const float startY = wc.y + (wc.h - lineH * 6.0f) * 0.5f;
+    const Rect rowRect{ gridX, startY, gridW, lineH };
+
+    const Color skyCol = Color::lerp(p.tertiary, darkMode ? p.onSurface : p.primary, 0.28f);
+    const Color mtnCol = Color::lerp(p.secondary, p.onSurfaceVariant, 0.32f);
+    ctx.drawText(r0, rowRect, 10.2f, FontWeight::Medium, skyCol.withAlpha(0.85f),
+                 HAlign::Left, VAlign::Center, FontFamily::Mono, false, true);
+    ctx.drawText(r1, { rowRect.x, startY + lineH * 1.0f, rowRect.w, lineH },
+                 10.2f, FontWeight::SemiBold, skyCol,
+                 HAlign::Left, VAlign::Center, FontFamily::Mono, false, true);
+    ctx.drawText(r2, { rowRect.x, startY + lineH * 2.0f, rowRect.w, lineH },
+                 10.2f, FontWeight::Medium, Color::lerp(skyCol, mtnCol, 0.55f),
+                 HAlign::Left, VAlign::Center, FontFamily::Mono, false, true);
+    ctx.drawText(r3, { rowRect.x, startY + lineH * 3.0f, rowRect.w, lineH },
+                 10.2f, FontWeight::SemiBold, mtnCol,
+                 HAlign::Left, VAlign::Center, FontFamily::Mono, false, true);
+    ctx.drawText(r4, { rowRect.x, startY + lineH * 4.0f, rowRect.w, lineH },
+                 10.2f, FontWeight::SemiBold, p.primary,
+                 HAlign::Left, VAlign::Center, FontFamily::Mono, false, true);
+    ctx.drawText(r5, { rowRect.x, startY + lineH * 5.0f, rowRect.w, lineH },
+                 10.2f, FontWeight::Medium, p.primary.withAlpha(0.62f),
+                 HAlign::Left, VAlign::Center, FontFamily::Mono, false, true);
+}
+
+void DashboardModule::renderAmbientOrbit(RenderCtx& ctx, const Rect& wc,
+                                         const Palette& p, bool darkMode) {
+    const float t = ambientTime_;
+    const float cx = wc.centerX();
+    const float cy = wc.centerY();
+
+    // Rich vertical gradient backdrop
+    const Color topBg = darkMode
+        ? Color::lerp(p.surfaceContainerLowest, p.primaryContainer, 0.22f)
+        : Color::lerp(p.surfaceContainerLow, Color::lerp(p.primaryContainer, p.secondary, 0.25f), 0.34f);
+    const Color botBg = darkMode
+        ? Color::lerp(p.surfaceContainerLowest, p.secondary, 0.12f)
+        : Color::lerp(p.surfaceContainer, p.primaryContainer, 0.22f);
+    ctx.fillVerticalGradientRect(wc, topBg, botBg);
+
+    // Soft smooth radial core glow (zero hard edges)
+    const float breathe = 0.5f + 0.5f * std::sin(t * 1.5f);
+    ctx.fillRadialGlow(cx, cy, 86.0f + breathe * 10.0f,
+                       p.primary.withAlpha(darkMode ? 0.24f : 0.16f), p.primary.withAlpha(0.0f));
+    ctx.fillRadialGlow(cx, cy, 42.0f + breathe * 6.0f,
+                       p.tertiary.withAlpha(darkMode ? 0.26f : 0.18f), p.tertiary.withAlpha(0.0f));
+
+    // Delicate orbital guide rings + rotating arc sweeps
+    ctx.strokeCircle(cx, cy, 20.0f, 1.0f, p.outlineVariant.withAlpha(0.18f));
+    ctx.strokeCircle(cx, cy, 34.0f, 1.0f, p.outlineVariant.withAlpha(0.13f));
+    ctx.strokeArc(cx, cy, 20.0f, std::fmod(t * 48.0f, 360.0f), 115.0f, 1.6f, p.primary.withAlpha(0.75f), true);
+    ctx.strokeArc(cx, cy, 20.0f, std::fmod(t * 48.0f + 180.0f, 360.0f), 55.0f, 1.4f, p.tertiary.withAlpha(0.65f), true);
+    ctx.strokeArc(cx, cy, 34.0f, std::fmod(-t * 28.0f, 360.0f), 90.0f, 1.3f, p.secondary.withAlpha(0.55f), true);
+
+    // 9 harmonic constellation nodes drifting across full 248x82 canvas
+    struct NodeDef { float rx, ry, fx, fy, px, py, r; int col; };
+    static constexpr NodeDef kNodes[9] = {
+        { 98.0f, 24.0f, 0.42f, 0.65f, 0.0f, 0.4f, 2.7f, 0 },
+        { 90.0f, 27.0f, 0.36f, 0.54f, 1.7f, 2.1f, 2.2f, 2 },
+        { 84.0f, 21.0f, 0.51f, 0.72f, 3.2f, 0.9f, 2.4f, 1 },
+        { 72.0f, 29.0f, 0.45f, 0.39f, 4.5f, 2.8f, 2.1f, 0 },
+        { 64.0f, 22.0f, 0.62f, 0.88f, 0.9f, 4.1f, 2.6f, 2 },
+        { 56.0f, 26.0f, 0.55f, 0.47f, 2.4f, 5.2f, 2.0f, 1 },
+        { 102.0f, 19.0f, 0.29f, 0.61f, 5.1f, 1.3f, 2.3f, 0 },
+        { 78.0f, 25.0f, 0.33f, 0.81f, 1.2f, 3.4f, 2.0f, 2 },
+        { 46.0f, 18.0f, 0.74f, 0.58f, 3.8f, 0.6f, 2.4f, 1 },
+    };
+
+    const Color cols[3] = { p.primary, p.secondary, p.tertiary };
+    Vec2 pos[9];
+    for (int i = 0; i < 9; ++i) {
+        const auto& n = kNodes[i];
+        pos[i] = {
+            cx + std::sin(t * n.fx + n.px) * n.rx,
+            cy + std::cos(t * n.fy + n.py) * n.ry
+        };
+    }
+
+    // Proximity constellation filaments
+    constexpr float kMaxDist = 72.0f;
+    for (int i = 0; i < 9; ++i) {
+        for (int j = i + 1; j < 9; ++j) {
+            const float dx = pos[j].x - pos[i].x;
+            const float dy = pos[j].y - pos[i].y;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            if (d < kMaxDist) {
+                const float strength = 1.0f - (d / kMaxDist);
+                ctx.fillLine(pos[i], pos[j], 0.95f,
+                             Color::lerp(cols[kNodes[i].col], cols[kNodes[j].col], 0.5f)
+                                 .withAlpha(0.46f * strength * strength));
+            }
+        }
+    }
+
+    // Draw nodes with smooth soft radial halos
+    for (int i = 0; i < 9; ++i) {
+        const Color c = cols[kNodes[i].col];
+        ctx.fillRadialGlow(pos[i].x, pos[i].y, kNodes[i].r * 4.2f,
+                           c.withAlpha(0.45f), c.withAlpha(0.0f));
+        ctx.fillCircle(pos[i].x, pos[i].y, kNodes[i].r,
+                       Color::lerp(c, darkMode ? p.onSurface : Color{ 1, 1, 1, 1 }, 0.28f));
+    }
+
+    // Rotating central 4-point celestial spark
+    ctx.pushRotate(std::fmod(t * 22.0f, 360.0f), cx, cy);
+    const float arm = 6.8f + breathe * 1.6f;
+    const Color sparkCol = Color::lerp(p.primary, p.onSurface, darkMode ? 0.45f : 0.15f);
+    ctx.fillLine({ cx - arm, cy }, { cx + arm, cy }, 1.5f, sparkCol.withAlpha(0.9f));
+    ctx.fillLine({ cx, cy - arm }, { cx, cy + arm }, 1.5f, sparkCol.withAlpha(0.9f));
+    ctx.fillCircle(cx, cy, 3.0f, sparkCol);
+    ctx.popTransform();
+}
+
+void DashboardModule::renderAmbientCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay) {
     const Palette& p = state.palette;
     const Rect& wc = lay.weatherCard;
     const float hov = clamp01(weatherHoverT_.current);
+    const bool darkMode = state.config.darkMode;
 
-    ctx.fillRoundedRect(wc, 18.0f, Color::lerp(p.surfaceContainer, p.surfaceContainerHigh, hov * 0.55f));
-    ctx.strokeRoundedRect(wc, 18.0f, 1.0f, p.outlineVariant.withAlpha(0.14f + 0.14f * hov));
-
-    // Left 44x44 rounded network status icon badge
-    const Rect badgeR{ wc.x + 12.0f, wc.centerY() - 22.0f, 44.0f, 44.0f };
-    const bool connected = state.sys.netConnected;
-    const bool isWifi = connected && state.sys.netIsWifi;
-    const Color badgeBg = connected ? p.primaryContainer : p.surfaceContainerHigh;
-    const Color badgeFg = connected ? p.primary : p.onSurfaceVariant.withAlpha(0.65f);
-    const wchar_t netGlyph = !connected
-        ? icons::WifiOff
-        : (isWifi ? icons::Wifi : icons::Ethernet);
-
-    ctx.fillRoundedRect(badgeR, 14.0f, badgeBg);
-    ctx.drawIconGlyph(netGlyph, badgeR, 19.0f, badgeFg);
-
-    // Main text column (full 170px width between badge + 10px gap and 12px right padding)
-    const float tx = badgeR.right() + 10.0f;
-    const float tw = wc.right() - 12.0f - tx;
-
-    // Compact shell mode pill (Tiled / Float) anchored top-right of row 1
-    const std::wstring modeLabel = state.tilingEnabled ? L"Tiled" : L"Float";
-    const Vec2 modeSz = ctx.measureText(modeLabel, 9.5f, FontWeight::SemiBold, FontFamily::Sans);
-    const float pillW = std::max(38.0f, modeSz.x + 12.0f);
-    const Rect modeR{ wc.right() - 12.0f - pillW, wc.y + 14.0f, pillW, 18.0f };
-    const Color modeBg = state.tilingEnabled ? p.primaryContainer : p.surfaceContainerHigh;
-    const Color modeFg = state.tilingEnabled ? p.primary : p.onSurfaceVariant;
-    ctx.fillRoundedRect(modeR, 9.0f, modeBg);
-    ctx.drawText(modeLabel, modeR, 9.5f, FontWeight::SemiBold, modeFg,
-                 HAlign::Center, VAlign::Center, FontFamily::Sans, false, false);
-
-    // Row 1: active connection name (or Disconnected)
-    const std::wstring netTitle = connected
-        ? (state.sys.netName.empty() ? (isWifi ? L"Wi-Fi" : L"Ethernet") : state.sys.netName)
-        : L"Disconnected";
-    const float titleW = std::max(40.0f, modeR.left() - 6.0f - tx);
-    ctx.drawText(netTitle, { tx, wc.y + 13.0f, titleW, 20.0f },
-                 13.0f, FontWeight::SemiBold,
-                 connected ? p.onSurface : p.onSurfaceVariant,
-                 HAlign::Left, VAlign::Center, FontFamily::Sans, true, false);
-
-    // Row 2: local host name + Local status
-    const std::wstring hostSub = state.sys.computerName.empty()
-        ? L"Local device"
-        : (state.sys.computerName + L" \u00B7 Local");
-    ctx.drawText(hostSub, { tx, wc.y + 34.0f, tw, 16.0f },
-                 11.0f, FontWeight::Medium, p.onSurfaceVariant,
-                 HAlign::Left, VAlign::Center, FontFamily::Sans, true, false);
-
-    // Row 3: audio level + active local flags (BT / DND / Awake / Night)
-    std::wstring meta;
-    if (state.audio.muted) {
-        meta = L"Muted";
+    // Clipped rounded ambient art canvas (zero bleed past 18px corners)
+    ctx.pushClipRounded(wc, 18.0f);
+    if (ambientMode_ == 1) {
+        renderAmbientAscii(ctx, wc, p, darkMode);
+    } else if (ambientMode_ == 2) {
+        renderAmbientOrbit(ctx, wc, p, darkMode);
     } else {
-        const int volPct = static_cast<int>(clamp01(state.audio.volume) * 100.0f + 0.5f);
-        wchar_t volBuf[24];
-        std::swprintf(volBuf, 24, L"Vol %d%%", volPct);
-        meta = volBuf;
+        renderAmbientCelestia(ctx, wc, p, darkMode);
     }
-    if (state.sys.btAvailable && state.sys.btEnabled) {
-        meta += L" \u00B7 BT";
+
+    // Subtle soft flash pulse when cycling modes
+    if (modeFlashT_ > 0.005f) {
+        ctx.fillRect(wc, p.primary.withAlpha(0.18f * modeFlashT_));
     }
-    if (state.dnd) {
-        meta += L" \u00B7 DND";
+
+    // Tiny frosted mode indicator pill shown ONLY on hover (resting card is pure art!)
+    if (hov > 0.02f) {
+        static constexpr const wchar_t* kNames[3] = { L"Celestia", L"ASCII", L"Orbit" };
+        const int modeIdx = std::clamp(ambientMode_, 0, 2);
+        const std::wstring label = std::wstring(kNames[modeIdx]) + L"  " +
+                                   std::to_wstring(modeIdx + 1) + L"/3";
+        const Vec2 sz = ctx.measureText(label, 9.5f, FontWeight::SemiBold, FontFamily::Sans);
+        const float pw = std::max(58.0f, sz.x + 14.0f);
+        const Rect pillR{ wc.right() - 8.0f - pw, wc.bottom() - 8.0f - 18.0f, pw, 18.0f };
+        ctx.fillRoundedRect(pillR, 9.0f, p.surfaceContainer.withAlpha(0.84f * hov));
+        ctx.strokeRoundedRect(pillR, 9.0f, 1.0f, p.outlineVariant.withAlpha(0.28f * hov));
+        ctx.drawText(label, pillR, 9.5f, FontWeight::SemiBold, p.onSurface.withAlpha(0.92f * hov),
+                     HAlign::Center, VAlign::Center, FontFamily::Sans, false, true);
     }
-    if (state.keepAwake) {
-        meta += L" \u00B7 Awake";
-    }
-    if (state.sys.nightLightSupported && state.sys.nightLightEnabled) {
-        meta += L" \u00B7 Night";
-    }
-    ctx.drawText(meta, { tx, wc.y + 52.0f, tw, 16.0f },
-                 10.0f, FontWeight::Medium,
-                 state.audio.muted ? p.error.withAlpha(0.85f) : p.onSurfaceVariant.withAlpha(0.78f),
-                 HAlign::Left, VAlign::Center, FontFamily::Sans, true, true);
+    ctx.popClip();
+
+    // Crisp outer glass rim matching sibling dashboard cards
+    ctx.strokeRoundedRect(wc, 18.0f, 1.0f, p.outlineVariant.withAlpha(0.18f + 0.18f * hov));
 }
 
 void DashboardModule::renderCalendarCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay) {
@@ -1045,7 +1379,10 @@ bool DashboardModule::onMouseDown(float x, float y, int button, const AppState& 
             state.animTick();
             state.redraw();
         } else {
-            state.emit(Action::openDrawer(DrawerId::ControlCenter));
+            ambientMode_ = (ambientMode_ + 1) % 3;
+            modeFlashT_ = 1.0f;
+            state.animTick();
+            state.redraw();
         }
         return true;
     }

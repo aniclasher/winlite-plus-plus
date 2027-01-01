@@ -868,6 +868,91 @@ void RenderCtx::fillLine(Vec2 a, Vec2 b, float strokeWidth, const Color& col, bo
                         roundCap ? impl_->dev->roundCapStyle.Get() : nullptr);
 }
 
+void RenderCtx::fillVerticalGradientRect(const Rect& r, const Color& topCol, const Color& bottomCol) {
+    if (!impl_ || r.empty() || (topCol.a <= 0.001f && bottomCol.a <= 0.001f)) return;
+    D2D1_GRADIENT_STOP stops[2] = {
+        { 0.0f, toD2D(topCol) },
+        { 1.0f, toD2D(bottomCol) },
+    };
+    ComPtr<ID2D1GradientStopCollection> coll;
+    if (FAILED(impl_->dc->CreateGradientStopCollection(stops, 2, &coll)) || !coll) return;
+    ComPtr<ID2D1LinearGradientBrush> grad;
+    if (FAILED(impl_->dc->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.x, r.y),
+                                                D2D1::Point2F(r.x, r.bottom())),
+            coll.Get(), &grad)) || !grad) return;
+    impl_->dc->FillRectangle(toD2DRect(r), grad.Get());
+}
+
+void RenderCtx::fillRadialGlow(float cx, float cy, float radius, const Color& innerCol, const Color& outerCol) {
+    if (!impl_ || radius <= 0.1f || (innerCol.a <= 0.001f && outerCol.a <= 0.001f)) return;
+    D2D1_GRADIENT_STOP stops[3] = {
+        { 0.0f, toD2D(innerCol) },
+        { 0.45f, toD2D(Color::lerp(innerCol, outerCol, 0.58f)) },
+        { 1.0f, toD2D(outerCol) },
+    };
+    ComPtr<ID2D1GradientStopCollection> coll;
+    if (FAILED(impl_->dc->CreateGradientStopCollection(stops, 3, &coll)) || !coll) return;
+    ComPtr<ID2D1RadialGradientBrush> grad;
+    if (FAILED(impl_->dc->CreateRadialGradientBrush(
+            D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0.0f, 0.0f), radius, radius),
+            coll.Get(), &grad)) || !grad) return;
+    impl_->dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), grad.Get());
+}
+
+void RenderCtx::strokePolyline(const Vec2* pts, size_t count, float strokeWidth, const Color& col, bool roundCap) {
+    if (!impl_ || !pts || count < 2 || strokeWidth <= 0.0f || col.a <= 0.001f) return;
+    ComPtr<ID2D1PathGeometry> geom;
+    if (FAILED(impl_->dev->d2dFactory->CreatePathGeometry(&geom)) || !geom) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geom->Open(&sink)) || !sink) return;
+    sink->BeginFigure(D2D1::Point2F(pts[0].x, pts[0].y), D2D1_FIGURE_BEGIN_HOLLOW);
+    for (size_t i = 1; i < count; ++i) {
+        sink->AddLine(D2D1::Point2F(pts[i].x, pts[i].y));
+    }
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    if (FAILED(sink->Close())) return;
+    impl_->setColor(col);
+    impl_->dc->DrawGeometry(geom.Get(), impl_->brush, strokeWidth,
+                            roundCap ? impl_->dev->roundCapStyle.Get() : nullptr);
+}
+
+void RenderCtx::fillWaveArea(const Vec2* ridgePts, size_t count, float bottomY,
+                             const Color& topCol, const Color& bottomCol) {
+    if (!impl_ || !ridgePts || count < 2 || (topCol.a <= 0.001f && bottomCol.a <= 0.001f)) return;
+    float minY = ridgePts[0].y;
+    for (size_t i = 1; i < count; ++i) {
+        if (ridgePts[i].y < minY) minY = ridgePts[i].y;
+    }
+    if (bottomY <= minY + 0.1f) return;
+
+    ComPtr<ID2D1PathGeometry> geom;
+    if (FAILED(impl_->dev->d2dFactory->CreatePathGeometry(&geom)) || !geom) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geom->Open(&sink)) || !sink) return;
+
+    sink->BeginFigure(D2D1::Point2F(ridgePts[0].x, bottomY), D2D1_FIGURE_BEGIN_FILLED);
+    for (size_t i = 0; i < count; ++i) {
+        sink->AddLine(D2D1::Point2F(ridgePts[i].x, ridgePts[i].y));
+    }
+    sink->AddLine(D2D1::Point2F(ridgePts[count - 1].x, bottomY));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    if (FAILED(sink->Close())) return;
+
+    D2D1_GRADIENT_STOP stops[2] = {
+        { 0.0f, toD2D(topCol) },
+        { 1.0f, toD2D(bottomCol) },
+    };
+    ComPtr<ID2D1GradientStopCollection> coll;
+    if (FAILED(impl_->dc->CreateGradientStopCollection(stops, 2, &coll)) || !coll) return;
+    ComPtr<ID2D1LinearGradientBrush> grad;
+    if (FAILED(impl_->dc->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(ridgePts[0].x, minY),
+                                                D2D1::Point2F(ridgePts[0].x, bottomY)),
+            coll.Get(), &grad)) || !grad) return;
+    impl_->dc->FillGeometry(geom.Get(), grad.Get());
+}
+
 void RenderCtx::fillCircle(float cx, float cy, float radius, const Color& col) {
     if (!impl_ || radius <= 0.0f || col.a <= 0.001f) return;
     impl_->setColor(col);

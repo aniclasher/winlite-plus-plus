@@ -789,6 +789,11 @@ public:
     void fillRoundedRect(const Rect& r, float rx, float ry, const Color& col);
     void strokeRoundedRect(const Rect& r, float radius, float strokeWidth, const Color& col);
     void fillLine(Vec2 a, Vec2 b, float strokeWidth, const Color& col, bool roundCap = true);
+    void fillVerticalGradientRect(const Rect& r, const Color& topCol, const Color& bottomCol);
+    void fillRadialGlow(float cx, float cy, float radius, const Color& innerCol, const Color& outerCol);
+    void strokePolyline(const Vec2* pts, size_t count, float strokeWidth, const Color& col, bool roundCap = true);
+    void fillWaveArea(const Vec2* ridgePts, size_t count, float bottomY,
+                      const Color& topCol, const Color& bottomCol);
 
     void fillCircle(float cx, float cy, float radius, const Color& col);
     void strokeCircle(float cx, float cy, float radius, float strokeWidth, const Color& col);
