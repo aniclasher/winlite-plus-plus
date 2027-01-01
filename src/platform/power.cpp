@@ -1,0 +1,1011 @@
+#include "platform/power.hpp"
+
+#include <powrprof.h>
+#include <sddl.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <cstring>
+#include <cwchar>
+#include <string>
+#include <vector>
+
+namespace winlite {
+
+namespace {
+
+bool enableShutdownPrivilege() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        return false;
+    }
+
+    TOKEN_PRIVILEGES tp = {};
+    if (!LookupPrivilegeValueW(nullptr, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) {
+        CloseHandle(token);
+        return false;
+    }
+
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+
+    BOOL ok = AdjustTokenPrivileges(token, FALSE, &tp, 0, nullptr, nullptr);
+    DWORD err = GetLastError();
+    CloseHandle(token);
+    return ok && err == ERROR_SUCCESS;
+}
+
+std::wstring getCurrentExePath() {
+    std::wstring path(MAX_PATH, L'\0');
+    while (true) {
+        DWORD len = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        if (len == 0) return L"";
+        if (len < path.size() - 1) {
+            path.resize(len);
+            return path;
+        }
+        path.resize(path.size() * 2);
+    }
+}
+
+std::wstring xmlEscape(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 16);
+    for (wchar_t c : s) {
+        switch (c) {
+            case L'&':  out += L"&amp;"; break;
+            case L'<':  out += L"&lt;"; break;
+            case L'>':  out += L"&gt;"; break;
+            case L'"':  out += L"&quot;"; break;
+            case L'\'': out += L"&apos;"; break;
+            default:    out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+bool runHiddenProcess(const std::wstring& cmdLine, DWORD& exitCode) {
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi = {};
+    std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
+    mutableCmd.push_back(L'\0');
+
+    if (!CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    exitCode = code;
+    return true;
+}
+
+bool isProcessElevatedLocal() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION elev = {};
+    DWORD retLen = 0;
+    BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &retLen);
+    CloseHandle(token);
+    return ok && elev.TokenIsElevated != 0;
+}
+
+void setSecondaryTaskbarsVisible(int showCmd) {
+    HWND hSec = nullptr;
+    while ((hSec = FindWindowExW(nullptr, hSec, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        bool vis = IsWindowVisible(hSec) != FALSE;
+        if ((showCmd == SW_HIDE && vis) || (showCmd == SW_SHOW && !vis)) {
+            ShowWindow(hSec, showCmd);
+        }
+    }
+}
+
+void clearWindowRegionIfSet(HWND hwnd) {
+    if (!hwnd) return;
+    RECT rc = {};
+    if (GetWindowRgnBox(hwnd, &rc) != ERROR) {
+        SetWindowRgn(hwnd, nullptr, TRUE);
+    }
+}
+
+bool isTaskbarClassHwnd(HWND hwnd) {
+    if (!hwnd) return false;
+    wchar_t cls[64] = {};
+    int len = GetClassNameW(hwnd, cls, 63);
+    if (len <= 0) return false;
+    return wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+}
+
+uintptr_t queryAppBarState() {
+    APPBARDATA abd = {};
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    return static_cast<uintptr_t>(SHAppBarMessage(ABM_GETSTATE, &abd));
+}
+
+void applyAppBarState(uintptr_t state) {
+    APPBARDATA abd = {};
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    abd.lParam = static_cast<LPARAM>(state);
+    SHAppBarMessage(ABM_SETSTATE, &abd);
+}
+
+PowerService* g_taskbarGuard = nullptr;
+
+void CALLBACK taskbarEventHookProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
+                                   LONG idObject, LONG idChild, DWORD, DWORD) {
+    if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
+    if (event != EVENT_OBJECT_SHOW && event != EVENT_OBJECT_LOCATIONCHANGE) return;
+    if (!g_taskbarGuard || !g_taskbarGuard->isTaskbarHidden()) return;
+    if (!isTaskbarClassHwnd(hwnd)) return;
+
+    if (event == EVENT_OBJECT_SHOW || IsWindowVisible(hwnd)) {
+        // Re-hide immediately without activating if Explorer forced the native taskbar visible
+        // or repositioned it during a fullscreen app transition.
+        ShowWindowAsync(hwnd, SW_HIDE);
+    }
+}
+
+constexpr wchar_t kHookDllName[]        = L"winlite-pp-hook.dll";
+constexpr wchar_t kHookShmName[]        = L"Local\\WinLitePP_TaskbarHook_Shm";
+constexpr wchar_t kHookAliveEventName[] = L"Local\\WinLitePP_TaskbarHook_Alive";
+constexpr wchar_t kHookCmdMsgName[]     = L"WinLitePP_TaskbarHookCmd";
+constexpr ULONGLONG kHookRetryCooldownMs = 3000;
+
+struct TaskbarHookShm {
+    volatile LONG suppressTaskbar;
+    volatile LONG unloadFlag;
+    volatile DWORD hostPid;
+};
+
+std::wstring getSiblingPath(const wchar_t* filename) {
+    std::wstring exe = getCurrentExePath();
+    if (exe.empty()) return {};
+    size_t slash = exe.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return filename;
+    return exe.substr(0, slash + 1) + filename;
+}
+
+std::vector<HWND> collectTrayWindows() {
+    std::vector<HWND> out;
+    if (HWND hPrimary = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        out.push_back(hPrimary);
+    }
+    HWND hSec = nullptr;
+    while ((hSec = FindWindowExW(nullptr, hSec, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        out.push_back(hSec);
+    }
+    return out;
+}
+
+bool createSecurityDescriptor(const wchar_t* sddl, SECURITY_ATTRIBUTES& sa, PSECURITY_DESCRIPTOR& outSd) {
+    outSd = nullptr;
+    sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = FALSE;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &outSd, nullptr)) {
+        sa.lpSecurityDescriptor = outSd;
+        return true;
+    }
+    return false;
+}
+
+HANDLE createSharedEventWithFallback(const wchar_t* name, DWORD* outErr, int* outTier) {
+    static constexpr const wchar_t* kSddls[] = {
+        L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x00100000;;;IU)(A;;0x00100000;;;AU)S:(ML;;NW;;;LW)",
+        L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x00100000;;;IU)(A;;0x00100000;;;AU)",
+        nullptr
+    };
+    DWORD lastErr = 0;
+    for (int i = 0; i < 3; ++i) {
+        HANDLE h = nullptr;
+        if (kSddls[i]) {
+            SECURITY_ATTRIBUTES sa{};
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (!createSecurityDescriptor(kSddls[i], sa, sd)) {
+                lastErr = GetLastError();
+                continue;
+            }
+            h = CreateEventW(&sa, TRUE, FALSE, name);
+            lastErr = h ? 0 : GetLastError();
+            LocalFree(sd);
+        } else {
+            h = CreateEventW(nullptr, TRUE, FALSE, name);
+            lastErr = h ? 0 : GetLastError();
+        }
+        if (h) {
+            if (outErr) *outErr = 0;
+            if (outTier) *outTier = i;
+            return h;
+        }
+    }
+    if (outErr) *outErr = lastErr;
+    if (outTier) *outTier = -1;
+    return nullptr;
+}
+
+HANDLE createSharedMappingWithFallback(const wchar_t* name, DWORD size, DWORD* outErr, int* outTier) {
+    static constexpr const wchar_t* kSddls[] = {
+        L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GR;;;IU)(A;;GR;;;AU)S:(ML;;NW;;;LW)",
+        L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GR;;;IU)(A;;GR;;;AU)",
+        nullptr
+    };
+    DWORD lastErr = 0;
+    for (int i = 0; i < 3; ++i) {
+        HANDLE h = nullptr;
+        if (kSddls[i]) {
+            SECURITY_ATTRIBUTES sa{};
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (!createSecurityDescriptor(kSddls[i], sa, sd)) {
+                lastErr = GetLastError();
+                continue;
+            }
+            h = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, size, name);
+            lastErr = h ? 0 : GetLastError();
+            LocalFree(sd);
+        } else {
+            h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, name);
+            lastErr = h ? 0 : GetLastError();
+        }
+        if (h) {
+            if (outErr) *outErr = 0;
+            if (outTier) *outTier = i;
+            return h;
+        }
+    }
+    if (outErr) *outErr = lastErr;
+    if (outTier) *outTier = -1;
+    return nullptr;
+}
+
+constexpr wchar_t kRunKeyPath[]       = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kRunValueName[]     = L"WinLitePP";
+constexpr wchar_t kSerializeKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize";
+constexpr wchar_t kWinlogonKeyPath[]  = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+
+bool containsCaseInsensitive(const std::wstring& haystack, const std::wstring& needle) {
+    if (needle.empty()) return true;
+    auto toLower = [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); };
+    auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                          [&](wchar_t a, wchar_t b) { return toLower(a) == toLower(b); });
+    return it != haystack.end();
+}
+
+bool readHkcuString(const wchar_t* subKey, const wchar_t* valueName, std::wstring& out) {
+    out.clear();
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, subKey, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD byteSize = 0;
+    LONG rc = RegQueryValueExW(hKey, valueName, nullptr, &type, nullptr, &byteSize);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || byteSize == 0) {
+        RegCloseKey(hKey);
+        return false;
+    }
+    std::wstring buf(byteSize / sizeof(wchar_t) + 1, L'\0');
+    rc = RegQueryValueExW(hKey, valueName, nullptr, &type,
+                          reinterpret_cast<LPBYTE>(buf.data()), &byteSize);
+    RegCloseKey(hKey);
+    if (rc != ERROR_SUCCESS) return false;
+    buf.resize(wcsnlen(buf.c_str(), buf.size()));
+    out = std::move(buf);
+    return true;
+}
+
+bool deleteHkcuValue(const wchar_t* subKey, const wchar_t* valueName, LONG* outErr = nullptr) {
+    HKEY hKey = nullptr;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, subKey, 0, KEY_SET_VALUE, &hKey);
+    if (rc == ERROR_FILE_NOT_FOUND) {
+        if (outErr) *outErr = ERROR_SUCCESS;
+        return true;
+    }
+    if (rc != ERROR_SUCCESS) {
+        if (outErr) *outErr = rc;
+        return false;
+    }
+    rc = RegDeleteValueW(hKey, valueName);
+    RegCloseKey(hKey);
+    if (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND) {
+        if (outErr) *outErr = ERROR_SUCCESS;
+        return true;
+    }
+    if (outErr) *outErr = rc;
+    return false;
+}
+
+bool setStartupDelayZero() {
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSerializeKeyPath, 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD zero = 0;
+    LONG rc = RegSetValueExW(hKey, L"StartupDelayInMSec", 0, REG_DWORD,
+                             reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+    RegCloseKey(hKey);
+    return rc == ERROR_SUCCESS;
+}
+
+} // namespace
+
+void PowerService::diagLog(const std::wstring& msg) const {
+    if (!diagnosticsLog_) return;
+
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    wchar_t prefix[64] = {};
+    swprintf_s(prefix, L"[%02u:%02u:%02u.%03u] [WinLite++ Power] ",
+               st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    std::wstring line = std::wstring(prefix) + msg + L"\r\n";
+    OutputDebugStringW(line.c_str());
+}
+
+void PowerService::setHookDllEnabled(bool enabled) {
+    if (hookDllEnabled_ == enabled) return;
+    hookDllEnabled_ = enabled;
+    diagLog(std::wstring(L"setHookDllEnabled=") + (enabled ? L"true" : L"false"));
+    if (!taskbarHidden_) return;
+
+    if (enabled) {
+        failedExplorerPid_ = 0;
+        hookRetryAfterTick_ = 0;
+        installExplorerHook();
+        enforceTaskbarHidden();
+    } else {
+        removeExplorerHook(false);
+        enforceTaskbarHidden();
+    }
+}
+
+void PowerService::setDiagnosticsLog(bool enabled) {
+    diagnosticsLog_ = enabled;
+    if (enabled) {
+        diagLog(L"Diagnostics logging enabled (elevated=" +
+                std::wstring(isProcessElevatedLocal() ? L"true" : L"false") +
+                L", hookActive=" + std::wstring(!trayHooks_.empty() ? L"true" : L"false") + L")");
+    }
+}
+
+void PowerService::saveAndEnableAutoHide() {
+    if (!savedAppBarState_) {
+        origAppBarState_ = queryAppBarState();
+        savedAppBarState_ = true;
+        if ((origAppBarState_ & ABS_AUTOHIDE) == 0) {
+            applyAppBarState(origAppBarState_ | ABS_AUTOHIDE);
+            modifiedAppBarState_ = true;
+            diagLog(L"ABM_SETSTATE: enabled ABS_AUTOHIDE (orig=" + std::to_wstring(origAppBarState_) + L")");
+        } else {
+            diagLog(L"ABM_GETSTATE: ABS_AUTOHIDE already enabled (state=" + std::to_wstring(origAppBarState_) + L")");
+        }
+    }
+}
+
+void PowerService::restoreAutoHideState() {
+    if (modifiedAppBarState_) {
+        applyAppBarState(origAppBarState_);
+        diagLog(L"ABM_SETSTATE: restored orig=" + std::to_wstring(origAppBarState_));
+        modifiedAppBarState_ = false;
+    }
+    savedAppBarState_ = false;
+}
+
+void PowerService::installWinEventHooks() {
+    g_taskbarGuard = this;
+    if (!showHook_) {
+        showHook_ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
+                                    nullptr, taskbarEventHookProc, 0, 0,
+                                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
+    if (!locHook_) {
+        locHook_ = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                                   nullptr, taskbarEventHookProc, 0, 0,
+                                   WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
+}
+
+void PowerService::removeWinEventHooks() {
+    if (showHook_) {
+        UnhookWinEvent(showHook_);
+        showHook_ = nullptr;
+    }
+    if (locHook_) {
+        UnhookWinEvent(locHook_);
+        locHook_ = nullptr;
+    }
+    if (g_taskbarGuard == this) {
+        g_taskbarGuard = nullptr;
+    }
+}
+
+bool PowerService::installExplorerHook() {
+    if (!hookDllEnabled_) return false;
+
+    auto trays = collectTrayWindows();
+    if (trays.empty()) {
+        diagLog(L"installExplorerHook: no tray windows found");
+        return false;
+    }
+
+    DWORD explorerPid = 0;
+    GetWindowThreadProcessId(trays[0], &explorerPid);
+    if (explorerPid == 0) return false;
+
+    std::vector<DWORD> tids;
+    for (HWND hw : trays) {
+        DWORD tid = GetWindowThreadProcessId(hw, nullptr);
+        if (tid != 0 && std::find(tids.begin(), tids.end(), tid) == tids.end()) {
+            tids.push_back(tid);
+        }
+    }
+
+    const bool sameExplorer = (!trayHooks_.empty() && hookedExplorerPid_ == explorerPid);
+    if (!sameExplorer && !trayHooks_.empty()) {
+        removeExplorerHook(false);
+    }
+
+    if (hookCmdMsg_ == 0) {
+        hookCmdMsg_ = RegisterWindowMessageW(kHookCmdMsgName);
+    }
+
+    // Create shared memory & alive event with explicit read/sync access for Medium IL explorer.exe
+    // so the hook works seamlessly even when WinLite++ runs elevated (Task Scheduler / Admin).
+    if (!hookAliveEvent_) {
+        DWORD err = 0;
+        int tier = -1;
+        hookAliveEvent_ = createSharedEventWithFallback(kHookAliveEventName, &err, &tier);
+        diagLog(hookAliveEvent_
+                    ? (L"CreateEventW OK (tier=" + std::to_wstring(tier) + L")")
+                    : (L"CreateEventW FAILED err=" + std::to_wstring(err)));
+    }
+
+    if (!hookShm_) {
+        DWORD err = 0;
+        int tier = -1;
+        hookShm_ = createSharedMappingWithFallback(kHookShmName, sizeof(TaskbarHookShm), &err, &tier);
+        if (hookShm_) {
+            hookShmPtr_ = MapViewOfFile(hookShm_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TaskbarHookShm));
+            diagLog(hookShmPtr_
+                        ? (L"CreateFileMappingW+MapView OK (tier=" + std::to_wstring(tier) + L")")
+                        : (L"MapViewOfFile FAILED err=" + std::to_wstring(GetLastError())));
+        } else {
+            diagLog(L"CreateFileMappingW FAILED err=" + std::to_wstring(err));
+        }
+    }
+
+    if (!hookAliveEvent_ || !hookShmPtr_) {
+        failedExplorerPid_ = explorerPid;
+        hookRetryAfterTick_ = GetTickCount64() + kHookRetryCooldownMs;
+        return false;
+    }
+
+    auto* shm = static_cast<TaskbarHookShm*>(hookShmPtr_);
+    shm->hostPid = GetCurrentProcessId();
+    InterlockedExchange(&shm->unloadFlag, 0);
+    InterlockedExchange(&shm->suppressTaskbar, 1);
+
+    if (!hookDll_) {
+        std::wstring dllPath = getSiblingPath(kHookDllName);
+        if (dllPath.empty() || GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            diagLog(L"Hook DLL missing: " + dllPath);
+            failedExplorerPid_ = explorerPid;
+            hookRetryAfterTick_ = GetTickCount64() + kHookRetryCooldownMs;
+            return false;
+        }
+        hookDll_ = LoadLibraryW(dllPath.c_str());
+        if (!hookDll_) {
+            diagLog(L"LoadLibraryW failed err=" + std::to_wstring(GetLastError()));
+            failedExplorerPid_ = explorerPid;
+            hookRetryAfterTick_ = GetTickCount64() + kHookRetryCooldownMs;
+            return false;
+        }
+    }
+
+    FARPROC rawProc = GetProcAddress(hookDll_, "WinLiteTaskbarCallWndProc");
+    HOOKPROC proc = nullptr;
+    std::memcpy(&proc, &rawProc, sizeof(proc));
+    if (!proc) {
+        diagLog(L"GetProcAddress(WinLiteTaskbarCallWndProc) failed err=" + std::to_wstring(GetLastError()));
+        failedExplorerPid_ = explorerPid;
+        hookRetryAfterTick_ = GetTickCount64() + kHookRetryCooldownMs;
+        return false;
+    }
+
+    for (DWORD tid : tids) {
+        if (std::find(hookedTids_.begin(), hookedTids_.end(), tid) != hookedTids_.end()) {
+            continue;
+        }
+        HHOOK hk = SetWindowsHookExW(WH_CALLWNDPROC, proc, hookDll_, tid);
+        if (hk) {
+            trayHooks_.push_back(hk);
+            hookedTids_.push_back(tid);
+        } else {
+            diagLog(L"SetWindowsHookExW failed tid=" + std::to_wstring(tid) +
+                    L" err=" + std::to_wstring(GetLastError()));
+        }
+    }
+
+    if (trayHooks_.empty()) {
+        failedExplorerPid_ = explorerPid;
+        hookRetryAfterTick_ = GetTickCount64() + kHookRetryCooldownMs;
+        return false;
+    }
+
+    hookedExplorerPid_ = explorerPid;
+    failedExplorerPid_ = 0;
+    hookRetryAfterTick_ = 0;
+
+    // Trigger synchronous subclass installation on Explorer's UI thread for every taskbar window.
+    for (HWND hw : trays) {
+        DWORD_PTR res = 0;
+        LRESULT sent = SendMessageTimeoutW(hw, hookCmdMsg_, 1, 0,
+                                           SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &res);
+        if (!sent) {
+            diagLog(L"SendMessageTimeoutW(install) failed err=" + std::to_wstring(GetLastError()));
+        }
+    }
+    diagLog(L"Explorer hook active pid=" + std::to_wstring(explorerPid) +
+            L" trays=" + std::to_wstring(trays.size()));
+    return true;
+}
+
+void PowerService::updateExplorerHookState(bool suppress) {
+    if (!hookShmPtr_) return;
+    auto* shm = static_cast<TaskbarHookShm*>(hookShmPtr_);
+    InterlockedExchange(&shm->unloadFlag, 0);
+    InterlockedExchange(&shm->suppressTaskbar, suppress ? 1 : 0);
+
+    if (hookCmdMsg_ != 0 && !trayHooks_.empty()) {
+        for (HWND hw : collectTrayWindows()) {
+            DWORD_PTR res = 0;
+            SendMessageTimeoutW(hw, hookCmdMsg_, suppress ? 1 : 0, 0,
+                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+        }
+    }
+}
+
+void PowerService::removeExplorerHook(bool restoreVisible) {
+    if (hookShmPtr_) {
+        auto* shm = static_cast<TaskbarHookShm*>(hookShmPtr_);
+        InterlockedExchange(&shm->suppressTaskbar, 0);
+        InterlockedExchange(&shm->unloadFlag, 1);
+    }
+
+    if (hookCmdMsg_ != 0 && !trayHooks_.empty()) {
+        for (HWND hw : collectTrayWindows()) {
+            DWORD_PTR res = 0;
+            SendMessageTimeoutW(hw, hookCmdMsg_, 2, restoreVisible ? 1 : 0,
+                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+        }
+    }
+
+    for (HHOOK hk : trayHooks_) {
+        if (hk) UnhookWindowsHookEx(hk);
+    }
+    trayHooks_.clear();
+    hookedTids_.clear();
+    hookedExplorerPid_ = 0;
+
+    if (hookShmPtr_) {
+        UnmapViewOfFile(hookShmPtr_);
+        hookShmPtr_ = nullptr;
+    }
+    if (hookShm_) {
+        CloseHandle(hookShm_);
+        hookShm_ = nullptr;
+    }
+    if (hookAliveEvent_) {
+        CloseHandle(hookAliveEvent_);
+        hookAliveEvent_ = nullptr;
+    }
+    if (hookDll_) {
+        FreeLibrary(hookDll_);
+        hookDll_ = nullptr;
+    }
+}
+
+void PowerService::reinstallTaskbarHook() {
+    if (!taskbarHidden_) return;
+    failedExplorerPid_ = 0;
+    hookRetryAfterTick_ = 0;
+    removeExplorerHook(false);
+    saveAndEnableAutoHide();
+    installWinEventHooks();
+    if (hookDllEnabled_) {
+        installExplorerHook();
+    }
+    enforceTaskbarHidden();
+}
+
+PowerService::~PowerService() {
+    restoreTaskbar();
+}
+
+bool PowerService::lock() {
+    return LockWorkStation() != FALSE;
+}
+
+bool PowerService::sleep() {
+    enableShutdownPrivilege();
+    return SetSuspendState(FALSE, FALSE, FALSE) != FALSE;
+}
+
+bool PowerService::signOut() {
+    return ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_OTHER) != FALSE;
+}
+
+bool PowerService::restart() {
+    if (!enableShutdownPrivilege()) return false;
+    return ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER) != FALSE;
+}
+
+bool PowerService::shutdown() {
+    if (!enableShutdownPrivilege()) return false;
+    return ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER) != FALSE;
+}
+
+bool PowerService::setTaskbarHidden(bool hidden) {
+    HWND hPrimary = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!hPrimary && hidden) return false;
+
+    if (hidden) {
+        if (!savedState_ && hPrimary) {
+            origPrimaryVis_ = IsWindowVisible(hPrimary) != FALSE;
+            savedState_ = true;
+        }
+        taskbarHidden_ = true;
+        saveAndEnableAutoHide();
+
+        if (hPrimary && IsWindowVisible(hPrimary)) {
+            ShowWindow(hPrimary, SW_HIDE);
+        }
+        setSecondaryTaskbarsVisible(SW_HIDE);
+
+        installWinEventHooks();
+
+        // Open-Shell / ExplorerPatcher style in-process Shell_TrayWnd subclass hook.
+        if (hookDllEnabled_) {
+            installExplorerHook();
+        }
+    } else {
+        removeExplorerHook(true);
+        removeWinEventHooks();
+        restoreAutoHideState();
+        taskbarHidden_ = false;
+        for (HWND hw : collectTrayWindows()) {
+            clearWindowRegionIfSet(hw);
+        }
+        if (hPrimary && !IsWindowVisible(hPrimary)) {
+            ShowWindow(hPrimary, SW_SHOW);
+        }
+        setSecondaryTaskbarsVisible(SW_SHOW);
+        savedState_ = false;
+        failedExplorerPid_ = 0;
+        hookRetryAfterTick_ = 0;
+    }
+    return true;
+}
+
+void PowerService::enforceTaskbarHidden() {
+    if (!taskbarHidden_) return;
+
+    saveAndEnableAutoHide();
+    installWinEventHooks();
+
+    auto trays = collectTrayWindows();
+    if (trays.empty()) return;
+
+    if (hookDllEnabled_) {
+        DWORD explorerPid = 0;
+        GetWindowThreadProcessId(trays[0], &explorerPid);
+
+        bool missingTid = false;
+        for (HWND hw : trays) {
+            DWORD tid = GetWindowThreadProcessId(hw, nullptr);
+            if (tid != 0 && std::find(hookedTids_.begin(), hookedTids_.end(), tid) == hookedTids_.end()) {
+                missingTid = true;
+                break;
+            }
+        }
+
+        const bool needInstall = (explorerPid != 0 && (explorerPid != hookedExplorerPid_ || missingTid));
+        const bool canRetry = (explorerPid != failedExplorerPid_) || (GetTickCount64() >= hookRetryAfterTick_);
+        if (needInstall && canRetry) {
+            installExplorerHook();
+        } else if (hookShmPtr_) {
+            auto* shm = static_cast<TaskbarHookShm*>(hookShmPtr_);
+            InterlockedExchange(&shm->suppressTaskbar, 1);
+            InterlockedExchange(&shm->unloadFlag, 0);
+        }
+    }
+
+    for (HWND hw : trays) {
+        if (IsWindowVisible(hw)) {
+            diagLog(L"enforceTaskbarHidden: re-hiding visible tray hwnd");
+            if (hookCmdMsg_ != 0 && !trayHooks_.empty()) {
+                DWORD_PTR res = 0;
+                SendMessageTimeoutW(hw, hookCmdMsg_, 1, 0,
+                                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 300, &res);
+            }
+            if (IsWindowVisible(hw)) {
+                ShowWindow(hw, SW_HIDE);
+            }
+        }
+    }
+}
+
+void PowerService::restoreTaskbar() {
+    if (!taskbarHidden_ && !savedState_ && !savedAppBarState_ &&
+        trayHooks_.empty() && !showHook_ && !locHook_) {
+        return;
+    }
+    const bool shouldRestore = origPrimaryVis_ && (taskbarHidden_ || savedState_);
+    removeExplorerHook(shouldRestore);
+    removeWinEventHooks();
+    restoreAutoHideState();
+
+    for (HWND hw : collectTrayWindows()) {
+        clearWindowRegionIfSet(hw);
+    }
+
+    if (shouldRestore) {
+        HWND hPrimary = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (hPrimary) {
+            ShowWindow(hPrimary, SW_SHOW);
+        }
+        setSecondaryTaskbarsVisible(SW_SHOW);
+    }
+    taskbarHidden_ = false;
+    savedState_ = false;
+    failedExplorerPid_ = 0;
+    hookRetryAfterTick_ = 0;
+}
+
+bool PowerService::restartElevated() {
+    std::wstring exe = getCurrentExePath();
+    if (exe.empty()) return false;
+
+    SHELLEXECUTEINFOW sei = {};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+
+    return ShellExecuteExW(&sei) != FALSE;
+}
+
+bool PowerService::isAutoStartEnabled() {
+    std::wstring runVal;
+    if (readHkcuString(kRunKeyPath, kRunValueName, runVal) && !runVal.empty()) {
+        return true;
+    }
+    std::wstring shellVal;
+    if (readHkcuString(kWinlogonKeyPath, L"Shell", shellVal) &&
+        containsCaseInsensitive(shellVal, L"winlite-pp.exe")) {
+        return true;
+    }
+    return isStartupTaskInstalled();
+}
+
+bool PowerService::setAutoStartEnabled(bool enabled, std::wstring* outError) {
+    if (enabled) {
+        std::wstring exe = getCurrentExePath();
+        if (exe.empty()) {
+            if (outError) *outError = L"Unable to resolve executable path.";
+            return false;
+        }
+        std::wstring quotedExe = L"\"" + exe + L"\"";
+
+        HKEY hKey = nullptr;
+        LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, nullptr, 0,
+                                  KEY_SET_VALUE, nullptr, &hKey, nullptr);
+        if (rc != ERROR_SUCCESS) {
+            if (outError) *outError = L"Failed to open HKCU Run key (error " + std::to_wstring(rc) + L").";
+            return false;
+        }
+        DWORD bytes = static_cast<DWORD>((quotedExe.size() + 1) * sizeof(wchar_t));
+        rc = RegSetValueExW(hKey, kRunValueName, 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(quotedExe.c_str()), bytes);
+        RegCloseKey(hKey);
+        if (rc != ERROR_SUCCESS) {
+            if (outError) *outError = L"Failed to write HKCU Run value (error " + std::to_wstring(rc) + L").";
+            return false;
+        }
+        setStartupDelayZero();
+        return true;
+    }
+
+    bool ok = true;
+    LONG err = ERROR_SUCCESS;
+    if (!deleteHkcuValue(kRunKeyPath, kRunValueName, &err)) {
+        ok = false;
+        if (outError) *outError = L"Failed to remove HKCU Run entry (error " + std::to_wstring(err) + L").";
+    }
+
+    std::wstring shellVal;
+    if (readHkcuString(kWinlogonKeyPath, L"Shell", shellVal) &&
+        containsCaseInsensitive(shellVal, L"winlite-pp.exe")) {
+        if (!deleteHkcuValue(kWinlogonKeyPath, L"Shell", &err)) {
+            ok = false;
+            if (outError && outError->empty()) {
+                *outError = L"Failed to restore default Winlogon\\Shell (error " + std::to_wstring(err) + L").";
+            }
+        }
+    }
+
+    if (isStartupTaskInstalled()) {
+        std::wstring taskErr;
+        if (!uninstallStartupTask(&taskErr)) {
+            ok = false;
+            if (outError && outError->empty()) {
+                *outError = taskErr;
+            }
+        }
+    }
+    return ok;
+}
+
+bool PowerService::isStartupTaskInstalled() {
+    DWORD exitCode = 1;
+    if (!runHiddenProcess(L"schtasks.exe /Query /TN \"WinLitePP\"", exitCode)) {
+        return false;
+    }
+    return exitCode == 0;
+}
+
+bool PowerService::installStartupTask(std::wstring* outError) {
+    std::wstring exe = getCurrentExePath();
+    if (exe.empty()) {
+        if (outError) *outError = L"Unable to resolve executable path.";
+        return false;
+    }
+
+    std::wstring workDir = exe;
+    size_t slash = workDir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) workDir = workDir.substr(0, slash);
+
+    wchar_t userBuf[256] = {};
+    DWORD userLen = 256;
+    GetUserNameW(userBuf, &userLen);
+    std::wstring userId = userBuf;
+
+    wchar_t domainBuf[256] = {};
+    DWORD domainLen = 256;
+    if (GetEnvironmentVariableW(L"USERDOMAIN", domainBuf, domainLen) > 0) {
+        userId = std::wstring(domainBuf) + L"\\" + userBuf;
+    }
+
+    std::wstring xml =
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+        L"<Task version=\"1.4\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+        L"  <RegistrationInfo>\r\n"
+        L"    <Description>WinLite++ desktop shell (instant logon, elevated admin-window parity)</Description>\r\n"
+        L"  </RegistrationInfo>\r\n"
+        L"  <Triggers>\r\n"
+        L"    <LogonTrigger>\r\n"
+        L"      <Enabled>true</Enabled>\r\n"
+        L"      <UserId>" + xmlEscape(userId) + L"</UserId>\r\n"
+        L"      <Delay>PT0S</Delay>\r\n"
+        L"    </LogonTrigger>\r\n"
+        L"  </Triggers>\r\n"
+        L"  <Principals>\r\n"
+        L"    <Principal id=\"Author\">\r\n"
+        L"      <UserId>" + xmlEscape(userId) + L"</UserId>\r\n"
+        L"      <LogonType>InteractiveToken</LogonType>\r\n"
+        L"      <RunLevel>HighestAvailable</RunLevel>\r\n"
+        L"    </Principal>\r\n"
+        L"  </Principals>\r\n"
+        L"  <Settings>\r\n"
+        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+        L"    <AllowHardTerminate>true</AllowHardTerminate>\r\n"
+        L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n"
+        L"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n"
+        L"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n"
+        L"    <Enabled>true</Enabled>\r\n"
+        L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
+        L"    <Priority>2</Priority>\r\n"
+        L"  </Settings>\r\n"
+        L"  <Actions Context=\"Author\">\r\n"
+        L"    <Exec>\r\n"
+        L"      <Command>" + xmlEscape(exe) + L"</Command>\r\n"
+        L"      <WorkingDirectory>" + xmlEscape(workDir) + L"</WorkingDirectory>\r\n"
+        L"    </Exec>\r\n"
+        L"  </Actions>\r\n"
+        L"</Task>\r\n";
+
+    wchar_t tempDir[MAX_PATH] = {};
+    if (!GetTempPathW(MAX_PATH, tempDir)) {
+        if (outError) *outError = L"GetTempPathW failed.";
+        return false;
+    }
+    std::wstring xmlPath = std::wstring(tempDir) + L"winlite_pp_task.xml";
+
+    HANDLE hFile = CreateFileW(xmlPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        if (outError) *outError = L"Failed to create temporary task XML.";
+        return false;
+    }
+    const WORD bom = 0xFEFF;
+    DWORD written = 0;
+    WriteFile(hFile, &bom, sizeof(bom), &written, nullptr);
+    WriteFile(hFile, xml.data(), static_cast<DWORD>(xml.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(hFile);
+
+    std::wstring args = L"/Create /TN \"WinLitePP\" /XML \"" + xmlPath + L"\" /F";
+    bool ok = false;
+    if (isProcessElevatedLocal()) {
+        DWORD exitCode = 1;
+        ok = runHiddenProcess(L"schtasks.exe " + args, exitCode) && exitCode == 0;
+    } else {
+        SHELLEXECUTEINFOW sei = {};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = L"runas";
+        sei.lpFile = L"schtasks.exe";
+        sei.lpParameters = args.c_str();
+        sei.nShow = SW_HIDE;
+        if (ShellExecuteExW(&sei) && sei.hProcess) {
+            WaitForSingleObject(sei.hProcess, 15000);
+            DWORD exitCode = 1;
+            GetExitCodeProcess(sei.hProcess, &exitCode);
+            CloseHandle(sei.hProcess);
+            ok = (exitCode == 0);
+        }
+    }
+
+    DeleteFileW(xmlPath.c_str());
+    if (ok) {
+        // Remove Windows' artificial Explorer logon startup delay (only on explicit startup install).
+        setStartupDelayZero();
+    }
+    if (!ok && outError) *outError = L"schtasks /Create failed or was cancelled.";
+    return ok;
+}
+
+bool PowerService::uninstallStartupTask(std::wstring* outError) {
+    std::wstring args = L"/Delete /TN \"WinLitePP\" /F";
+    bool ok = false;
+    if (isProcessElevatedLocal()) {
+        DWORD exitCode = 1;
+        ok = runHiddenProcess(L"schtasks.exe " + args, exitCode) && exitCode == 0;
+    } else {
+        SHELLEXECUTEINFOW sei = {};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = L"runas";
+        sei.lpFile = L"schtasks.exe";
+        sei.lpParameters = args.c_str();
+        sei.nShow = SW_HIDE;
+        if (ShellExecuteExW(&sei) && sei.hProcess) {
+            WaitForSingleObject(sei.hProcess, 15000);
+            DWORD exitCode = 1;
+            GetExitCodeProcess(sei.hProcess, &exitCode);
+            CloseHandle(sei.hProcess);
+            ok = (exitCode == 0);
+        }
+    }
+    if (!ok && outError) *outError = L"schtasks /Delete failed or task not found.";
+    return ok;
+}
+
+bool PowerService::openWindowsSettings(const std::wstring& uri) {
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<intptr_t>(res) > 32;
+}
+
+} // namespace winlite

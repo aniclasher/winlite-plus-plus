@@ -1,0 +1,57 @@
+# Build directories
+build/
+build-*/
+out/
+dist/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+build.ninja
+.ninja_deps
+.ninja_log
+compile_commands.json
+
+# Binaries and compiled artifacts
+*.exe
+*.dll
+*.msi
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.sha256
+
+# Logs, temp, and backup files
+*.log
+*.tmp
+*.bak
+*.swp
+*.orig
+
+# IDE and editor files
+.vs/
+.vscode/
+.idea/
+.cache/
+*.user
+*.suo
+*.sln.docstates
+*.VC.db
+
+# OS metadata
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Certificates / keys / local secrets
+*.pfx
+*.p12
+*.cer
+*.crt
+*.key
+*.pem
+.env
+.env.*

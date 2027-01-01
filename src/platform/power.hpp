@@ -1,0 +1,98 @@
+#pragma once
+
+#include "common.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace winlite {
+
+// System power actions, safe idempotent Explorer taskbar hide/restore,
+// elevated relaunch, Task Scheduler instant-logon installer, and Settings URI launcher.
+class PowerService {
+public:
+    PowerService() = default;
+    ~PowerService();
+
+    PowerService(const PowerService&) = delete;
+    PowerService& operator=(const PowerService&) = delete;
+
+    static bool lock();
+    static bool sleep();
+    static bool signOut();
+    static bool restart();
+    static bool shutdown();
+
+    // Saves original taskbar visibility and ABM_GETSTATE on first hide, toggles
+    // Shell_TrayWnd + Shell_SecondaryTrayWnd, and restores idempotently (safe to call
+    // multiple times / on exit). Uses an Open-Shell / ExplorerPatcher-style thread-targeted
+    // WH_CALLWNDPROC + SetWindowSubclass hook DLL (winlite-pp-hook.dll) inside explorer.exe
+    // with empty window region clipping so the native taskbar cannot reappear even when
+    // elevated apps like Task Manager have focus or non-admin fullscreen apps transition.
+    // Falls back gracefully to EVENT_OBJECT_SHOW + EVENT_OBJECT_LOCATIONCHANGE WinEventHooks
+    // and ABS_AUTOHIDE if the DLL is unavailable or disabled.
+    bool setTaskbarHidden(bool hidden);
+    void enforceTaskbarHidden();
+    void reinstallTaskbarHook();
+    void restoreTaskbar();
+    bool isTaskbarHidden() const noexcept { return taskbarHidden_; }
+    bool isTaskbarHookActive() const noexcept { return !trayHooks_.empty(); }
+
+    // Optional runtime controls (safe to call before or after setTaskbarHidden).
+    void setHookDllEnabled(bool enabled);
+    bool isHookDllEnabled() const noexcept { return hookDllEnabled_; }
+    void setDiagnosticsLog(bool enabled);
+    bool isDiagnosticsLogEnabled() const noexcept { return diagnosticsLog_; }
+
+    // Relaunches current executable with UAC "runas" verb (admin-window parity).
+    static bool restartElevated();
+
+    // Pure-C++ autostart management (Run key, StartupDelayInMSec, Task Scheduler, Winlogon\Shell).
+    static bool isAutoStartEnabled();
+    static bool setAutoStartEnabled(bool enabled, std::wstring* outError = nullptr);
+
+    // Registers / removes Task Scheduler task "WinLite++" with RunLevel=HighestAvailable
+    // and PT0S zero-delay logon trigger (no UAC prompt at startup).
+    static bool installStartupTask(std::wstring* outError = nullptr);
+    static bool uninstallStartupTask(std::wstring* outError = nullptr);
+    static bool isStartupTaskInstalled();
+
+    // Opens a Windows ms-settings: URI or URL.
+    static bool openWindowsSettings(const std::wstring& uri = L"ms-settings:");
+
+private:
+    bool installExplorerHook();
+    void updateExplorerHookState(bool suppress);
+    void removeExplorerHook(bool restoreVisible);
+    void installWinEventHooks();
+    void removeWinEventHooks();
+    void saveAndEnableAutoHide();
+    void restoreAutoHideState();
+    void diagLog(const std::wstring& msg) const;
+
+    bool savedState_          = false;
+    bool origPrimaryVis_      = true;
+    bool taskbarHidden_       = false;
+    bool hookDllEnabled_      = true;
+    bool diagnosticsLog_      = false;
+    bool savedAppBarState_    = false;
+    bool modifiedAppBarState_ = false;
+    uintptr_t origAppBarState_ = 0;
+
+    HWINEVENTHOOK showHook_ = nullptr;
+    HWINEVENTHOOK locHook_  = nullptr;
+
+    HMODULE hookDll_ = nullptr;
+    HANDLE hookShm_ = nullptr;
+    void* hookShmPtr_ = nullptr;
+    HANDLE hookAliveEvent_ = nullptr;
+    UINT hookCmdMsg_ = 0;
+    std::vector<HHOOK> trayHooks_;
+    std::vector<DWORD> hookedTids_;
+    DWORD hookedExplorerPid_ = 0;
+    DWORD failedExplorerPid_ = 0;
+    ULONGLONG hookRetryAfterTick_ = 0;
+};
+
+} // namespace winlite

@@ -1,0 +1,38 @@
+#pragma once
+
+#include "common.hpp"
+
+#include <memory>
+#include <vector>
+
+namespace winlite {
+
+// Read-only (zero DLL injection!) Windows 10 64-bit System Tray enumerator.
+// Reads User Promoted Notification Area (Shell_TrayWnd -> TrayNotifyWnd ->
+// SysPager -> ToolbarWindow32) and Overflow Notification Area
+// (NotifyIconOverflowWindow -> ToolbarWindow32) via VirtualAllocEx/ReadProcessMemory.
+class TrayService {
+public:
+    TrayService();
+    ~TrayService();
+
+    TrayService(const TrayService&) = delete;
+    TrayService& operator=(const TrayService&) = delete;
+
+    // Enumerates visible tray icons from both main notification area and overflow popup.
+    // Returned HICON handles are owned/cached by TrayService until shutdown().
+    std::vector<TrayIconItem> enumerate();
+
+    // Dispatches left (0), right (1), or double (2) click to a tray icon owner window
+    // so apps display their REAL native popup/context menus at screenPt.
+    static bool sendClick(HWND hwnd, UINT uid, UINT callbackMsg, int button, POINT screenPt);
+
+    // Frees all cached HICON handles.
+    void shutdown();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace winlite

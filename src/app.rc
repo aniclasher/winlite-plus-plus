@@ -1,0 +1,35 @@
+// Embed application manifest (PerMonitorV2 DPI, ComCtl32 v6, asInvoker)
+// Define WINLITE_UIACCESS to embed the uiAccess="true" variant.
+#ifdef WINLITE_UIACCESS
+1 24 "app.uiaccess.manifest"
+#else
+1 24 "app.manifest"
+#endif
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "WinLite++"
+            VALUE "FileDescription", "WinLite++ - Lightweight Native C++20 Windows Desktop Shell"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "winlite-pp"
+            VALUE "OriginalFilename", "winlite-pp.exe"
+            VALUE "ProductName", "WinLite++"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
