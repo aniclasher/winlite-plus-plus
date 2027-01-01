@@ -540,6 +540,14 @@ void LauncherModule::reopenFromClose(const AppState& state) {
     state.redraw();
 }
 
+void LauncherModule::refreshIfOpen(const AppState& state) {
+    if (!isOpen_) return;
+    if (ctxMenuOpen_) {
+        closeContextMenu(state.config.animScale);
+    }
+    refreshResults(state, false);
+}
+
 void LauncherModule::onClose() {
     isOpen_ = false;
     query_.clear();

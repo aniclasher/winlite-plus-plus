@@ -25,8 +25,10 @@
 #include "platform/workspaces.hpp"
 
 #include <dwmapi.h>
+#include <knownfolders.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -61,6 +63,7 @@ constexpr UINT_PTR kTimerEdge           = 2;
 constexpr UINT_PTR kTimerRefreshWins    = 3;
 constexpr UINT_PTR kTimerShellBootBurst = 4;
 constexpr UINT_PTR kTimerWmSettle       = 5;
+constexpr UINT_PTR kTimerAppsRescan     = 6;
 
 constexpr UINT WM_APP_AUDIO            = WM_APP + 1;
 constexpr UINT WM_APP_WORKSPACES       = WM_APP + 2;
@@ -81,6 +84,7 @@ constexpr UINT WM_APP_SHELL_BOOT_HIDE  = WM_APP + 16;
 constexpr UINT WM_APP_WM_STATE         = WM_APP + 17;
 constexpr UINT WM_APP_TILING_TOGGLE    = WM_APP + 18;
 constexpr UINT WM_APP_DESKTOP_SWITCH   = WM_APP + 19;
+constexpr UINT WM_APP_APPS_CHANGED     = WM_APP + 20;
 
 constexpr int kHotkeyLauncher        = 101;
 constexpr int kHotkeyDashboard       = 102;
@@ -469,6 +473,9 @@ struct ShellApp {
     uint64_t dashRevealHoverMs = 0;
     uint64_t dashLeaveMs    = 0;
     uint64_t lastWeatherRefreshMs = 0;
+    uint64_t lastAppsScanMs = 0;
+    bool appsDirty          = false;
+    std::vector<ULONG> appNotifyIds;
     bool barKbFocusActive   = false;
 
     // Toggle race guard when clicking Bar icon closes Drawer via WA_INACTIVE
@@ -1386,6 +1393,15 @@ void openDrawer(ShellApp& app, DrawerId id) {
         app.launcherEdgeOpened = false;
         app.launcherClosing = false;
         app.launcherLeaveMs = 0;
+        if (app.appsDirty) {
+            app.appsDirty = false;
+            if (app.msgHwnd) KillTimer(app.msgHwnd, kTimerAppsRescan);
+            app.lastAppsScanMs = nowMs();
+            app.apps.rescanAsync();
+        } else if (nowMs() - app.lastAppsScanMs > 3000) {
+            app.lastAppsScanMs = nowMs();
+            app.apps.rescanIfChangedAsync();
+        }
     }
     g_hookAltTabActive.store(id == DrawerId::AltTab, std::memory_order_relaxed);
 
@@ -3676,6 +3692,47 @@ LRESULT CALLBACK DrawerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 }
 
+void unregisterAppNotifications(ShellApp& app) {
+    for (ULONG id : app.appNotifyIds) {
+        if (id != 0) SHChangeNotifyDeregister(id);
+    }
+    app.appNotifyIds.clear();
+}
+
+void registerAppNotifications(ShellApp& app) {
+    unregisterAppNotifications(app);
+    if (!app.msgHwnd) return;
+
+    struct WatchSpec {
+        const KNOWNFOLDERID* folderId;
+        int sources;
+    };
+    const WatchSpec specs[] = {
+        { &FOLDERID_Programs,       SHCNRF_InterruptLevel | SHCNRF_ShellLevel | SHCNRF_NewDelivery },
+        { &FOLDERID_CommonPrograms, SHCNRF_InterruptLevel | SHCNRF_ShellLevel | SHCNRF_NewDelivery },
+        { &FOLDERID_AppsFolder,     SHCNRF_ShellLevel | SHCNRF_NewDelivery },
+    };
+    constexpr LONG kEvents = SHCNE_CREATE | SHCNE_DELETE | SHCNE_RENAMEITEM |
+                             SHCNE_MKDIR | SHCNE_RMDIR | SHCNE_RENAMEFOLDER |
+                             SHCNE_UPDATEITEM | SHCNE_UPDATEDIR;
+
+    for (const auto& spec : specs) {
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (FAILED(SHGetKnownFolderIDList(*spec.folderId, 0, nullptr, &pidl)) || !pidl) {
+            continue;
+        }
+        SHChangeNotifyEntry entry{};
+        entry.pidl = pidl;
+        entry.fRecursive = TRUE;
+        ULONG id = SHChangeNotifyRegister(app.msgHwnd, spec.sources, kEvents,
+                                          WM_APP_APPS_CHANGED, 1, &entry);
+        CoTaskMemFree(pidl);
+        if (id != 0) {
+            app.appNotifyIds.push_back(id);
+        }
+    }
+}
+
 LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!g_app) return DefWindowProcW(hwnd, msg, wp, lp);
     auto& app = *g_app;
@@ -3692,6 +3749,8 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             enforceTaskbarIfActive(app);
             app.power.reinstallTaskbarHook();
         }
+        registerAppNotifications(app);
+        app.apps.rescanAsync();
         raiseTopmost(app);
         markAllDirty(app);
         return 0;
@@ -3768,6 +3827,11 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             } else if (wp == kTimerWmSettle) {
                 app.wm.onTimerTick(wp);
+            } else if (wp == kTimerAppsRescan) {
+                KillTimer(hwnd, kTimerAppsRescan);
+                app.appsDirty = false;
+                app.lastAppsScanMs = nowMs();
+                app.apps.rescanAsync();
             } else if (wp == kTimerRefreshWins) {
                 KillTimer(hwnd, kTimerRefreshWins);
                 if (app.state.activeDrawer == DrawerId::AltTab) {
@@ -3866,10 +3930,31 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_APP_APPS_CHANGED: {
+            PIDLIST_ABSOLUTE* pidls = nullptr;
+            LONG event = 0;
+            HANDLE hLock = SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wp),
+                                                     static_cast<DWORD>(lp), &pidls, &event);
+            if (hLock) {
+                SHChangeNotification_Unlock(hLock);
+            }
+            if (event != 0) {
+                app.appsDirty = true;
+                SetTimer(hwnd, kTimerAppsRescan, 750, nullptr);
+            }
+            return 0;
+        }
+
         case WM_APP_APPS_READY:
-            app.state.apps = app.apps.getAllApps();
-            if (app.state.activeDrawer == DrawerId::Launcher) {
-                app.dirtyDrawer = true;
+            if (app.apps.applyPendingScan()) {
+                app.lastAppsScanMs = nowMs();
+                app.gfx.clearIconCache();
+                app.state.apps = app.apps.getAllApps();
+                app.launcher.refreshIfOpen(app.state);
+                if (app.state.activeDrawer == DrawerId::Launcher) {
+                    app.dirtyDrawer = true;
+                    app.animating = true;
+                }
             }
             return 0;
 
@@ -4361,6 +4446,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     app.apps.start([&app](size_t) {
         if (app.msgHwnd) PostMessageW(app.msgHwnd, WM_APP_APPS_READY, 0, 0);
     });
+    app.lastAppsScanMs = nowMs();
+    registerAppNotifications(app);
 
     if (app.state.config.showMedia) {
         app.media.setChangeCallback([&app](const MediaInfo&) {
@@ -4479,6 +4566,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     KillTimer(app.msgHwnd, kTimerEdge);
     KillTimer(app.msgHwnd, kTimerRefreshWins);
     KillTimer(app.msgHwnd, kTimerWmSettle);
+    KillTimer(app.msgHwnd, kTimerAppsRescan);
+    unregisterAppNotifications(app);
 
     if (app.fsEventHookMin) {
         UnhookWinEvent(app.fsEventHookMin);

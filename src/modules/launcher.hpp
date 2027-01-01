@@ -27,6 +27,7 @@ public:
     void onOpen(const AppState& state) override;
     void onClose() override;
     void reopenFromClose(const AppState& state);
+    void refreshIfOpen(const AppState& state);
     void resetReveal() noexcept {
         revealSpring_.snap(0.0f);
         opacityT_ = opacity_ = 0.0f;

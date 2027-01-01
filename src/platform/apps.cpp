@@ -724,27 +724,122 @@ std::wstring getKnownFolderPath(REFKNOWNFOLDERID fid) {
     return res;
 }
 
+std::vector<std::wstring> getStartMenuRoots() {
+    std::vector<std::wstring> roots;
+    std::wstring userProg = getKnownFolderPath(FOLDERID_Programs);
+    std::wstring commonProg = getKnownFolderPath(FOLDERID_CommonPrograms);
+    if (!userProg.empty()) roots.push_back(std::move(userProg));
+    if (!commonProg.empty()) roots.push_back(std::move(commonProg));
+    return roots;
+}
+
+uint64_t computeStartMenuSignature(const std::vector<std::wstring>& roots,
+                                   const std::atomic<bool>& stopFlag) {
+    struct EntrySig {
+        std::wstring path;
+        uint64_t size = 0;
+        uint64_t mtime = 0;
+    };
+    std::vector<EntrySig> items;
+    items.reserve(128);
+
+    for (const auto& root : roots) {
+        if (stopFlag.load(std::memory_order_acquire)) break;
+        std::error_code ec;
+        std::filesystem::recursive_directory_iterator it(
+            std::filesystem::path(root),
+            std::filesystem::directory_options::skip_permission_denied,
+            ec);
+        std::filesystem::recursive_directory_iterator end;
+        for (; it != end && !ec; it.increment(ec)) {
+            if (stopFlag.load(std::memory_order_acquire)) break;
+            std::error_code itemEc;
+            if (!it->is_regular_file(itemEc) || itemEc) continue;
+            if (toLowerW(it->path().extension().wstring()) != L".lnk") continue;
+
+            EntrySig sig;
+            sig.path = toLowerW(it->path().wstring());
+            auto fsize = it->file_size(itemEc);
+            sig.size = itemEc ? 0ULL : static_cast<uint64_t>(fsize);
+            itemEc.clear();
+            auto ftime = it->last_write_time(itemEc);
+            sig.mtime = itemEc ? 0ULL : static_cast<uint64_t>(ftime.time_since_epoch().count());
+            items.push_back(std::move(sig));
+        }
+    }
+
+    std::sort(items.begin(), items.end(), [](const EntrySig& a, const EntrySig& b) {
+        return a.path < b.path;
+    });
+
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(items.size()));
+    for (const auto& item : items) {
+        mix(static_cast<uint64_t>(item.path.size()));
+        for (wchar_t ch : item.path) mix(static_cast<uint64_t>(ch));
+        mix(item.size);
+        mix(item.mtime);
+    }
+    return h;
+}
+
 } // namespace
 
 struct AppIndexService::Impl {
     mutable std::mutex mutex;
+    std::mutex workerMutex;
     std::vector<AppEntry> apps;
     std::unordered_map<std::wstring, int> recency;
     std::vector<HICON> ownedIcons;
+    std::vector<AppEntry> pendingApps;
+    std::unordered_map<std::wstring, int> pendingRecency;
+    std::vector<HICON> pendingIcons;
+    uint64_t pendingSig = 0;
+    uint64_t lastScanSig = 0;
+    bool hasLastScanSig = false;
+    bool hasPending = false;
     std::atomic<bool> ready{ false };
     std::atomic<bool> stopFlag{ false };
-    std::atomic<bool> rescanRequested{ false };
+    // Guarded by workerMutex:
+    bool workerActive = false;
+    bool rescanRequested = false;
+    bool rescanForce = true;
     std::thread worker;
     ReadyCallback onReady;
 
-    void clearIconsLocked() {
-        for (HICON h : ownedIcons) {
-            if (h) DestroyIcon(h);
+    void workerLoop() {
+        for (;;) {
+            bool force = false;
+            {
+                std::lock_guard<std::mutex> wl(workerMutex);
+                if (stopFlag.load(std::memory_order_acquire) || !rescanRequested) {
+                    workerActive = false;
+                    return;
+                }
+                force = rescanForce;
+                rescanForce = false;
+                rescanRequested = false;
+            }
+            runScan(!force);
         }
-        ownedIcons.clear();
     }
 
-    void runScan() {
+    void runScan(bool onlyIfChanged) {
+        const std::vector<std::wstring> roots = getStartMenuRoots();
+        const uint64_t sig = computeStartMenuSignature(roots, stopFlag);
+        if (stopFlag.load(std::memory_order_acquire)) return;
+
+        if (onlyIfChanged) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (hasLastScanSig && !hasPending && sig == lastScanSig) {
+                return;
+            }
+        }
+
         HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         bool comOwned = (hrCom == S_OK || hrCom == S_FALSE);
 
@@ -752,12 +847,6 @@ struct AppIndexService::Impl {
         std::vector<AppEntry> found;
         std::vector<HICON> newIcons;
         std::unordered_set<std::wstring> seenNames;
-
-        std::vector<std::wstring> roots;
-        std::wstring userProg = getKnownFolderPath(FOLDERID_Programs);
-        std::wstring commonProg = getKnownFolderPath(FOLDERID_CommonPrograms);
-        if (!userProg.empty()) roots.push_back(userProg);
-        if (!commonProg.empty()) roots.push_back(commonProg);
 
         IShellLinkW* psl = nullptr;
         IPersistFile* ppf = nullptr;
@@ -876,17 +965,24 @@ struct AppIndexService::Impl {
         });
 
         size_t count = found.size();
+        std::vector<HICON> supersededPendingIcons;
+        ReadyCallback cb;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            clearIconsLocked();
-            apps = std::move(found);
-            ownedIcons = std::move(newIcons);
-            recency = std::move(recMap);
+            supersededPendingIcons.swap(pendingIcons);
+            pendingApps = std::move(found);
+            pendingIcons = std::move(newIcons);
+            pendingRecency = std::move(recMap);
+            pendingSig = sig;
+            hasPending = true;
+            cb = onReady;
         }
-        ready.store(true, std::memory_order_release);
+        for (HICON h : supersededPendingIcons) {
+            if (h) DestroyIcon(h);
+        }
 
-        if (onReady) {
-            onReady(count);
+        if (cb && !stopFlag.load(std::memory_order_acquire)) {
+            cb(count);
         }
     }
 };
@@ -899,29 +995,118 @@ AppIndexService::~AppIndexService() {
 
 void AppIndexService::start(ReadyCallback onReady) {
     stop();
-    impl_->onReady = std::move(onReady);
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->onReady = std::move(onReady);
+    }
     impl_->stopFlag.store(false, std::memory_order_release);
-    impl_->worker = std::thread([this] { impl_->runScan(); });
+    rescanAsync();
 }
 
 void AppIndexService::stop() {
     if (!impl_) return;
-    impl_->stopFlag.store(true, std::memory_order_release);
-    if (impl_->worker.joinable()) {
-        impl_->worker.join();
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> wl(impl_->workerMutex);
+        impl_->stopFlag.store(true, std::memory_order_release);
+        impl_->rescanRequested = false;
+        impl_->rescanForce = false;
+        impl_->workerActive = false;
+        toJoin = std::move(impl_->worker);
     }
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->clearIconsLocked();
-    impl_->apps.clear();
-    impl_->ready.store(false, std::memory_order_release);
+    if (toJoin.joinable()) {
+        toJoin.join();
+    }
+    std::vector<HICON> toDestroy;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        toDestroy.swap(impl_->ownedIcons);
+        toDestroy.insert(toDestroy.end(), impl_->pendingIcons.begin(), impl_->pendingIcons.end());
+        impl_->pendingIcons.clear();
+        impl_->pendingApps.clear();
+        impl_->pendingRecency.clear();
+        impl_->hasPending = false;
+        impl_->hasLastScanSig = false;
+        impl_->apps.clear();
+        impl_->onReady = {};
+        impl_->ready.store(false, std::memory_order_release);
+    }
+    for (HICON h : toDestroy) {
+        if (h) DestroyIcon(h);
+    }
 }
 
 void AppIndexService::rescanAsync() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> wl(impl_->workerMutex);
+    if (impl_->stopFlag.load(std::memory_order_acquire)) return;
+    impl_->rescanForce = true;
+    impl_->rescanRequested = true;
+    if (impl_->workerActive) {
+        return;
+    }
     if (impl_->worker.joinable()) {
         impl_->worker.join();
     }
-    impl_->stopFlag.store(false, std::memory_order_release);
-    impl_->worker = std::thread([this] { impl_->runScan(); });
+    impl_->workerActive = true;
+    impl_->worker = std::thread([this] { impl_->workerLoop(); });
+}
+
+void AppIndexService::rescanIfChangedAsync() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> wl(impl_->workerMutex);
+    if (impl_->stopFlag.load(std::memory_order_acquire)) return;
+    impl_->rescanRequested = true;
+    if (impl_->workerActive) {
+        return;
+    }
+    if (impl_->worker.joinable()) {
+        impl_->worker.join();
+    }
+    impl_->workerActive = true;
+    impl_->worker = std::thread([this] { impl_->workerLoop(); });
+}
+
+bool AppIndexService::applyPendingScan() {
+    if (!impl_) return false;
+    std::vector<HICON> oldIcons;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (!impl_->hasPending) return false;
+
+        // Preserve any launches recorded while the background scan was in flight.
+        for (const auto& kv : impl_->recency) {
+            int& dst = impl_->pendingRecency[kv.first];
+            if (kv.second > dst) dst = kv.second;
+        }
+        for (auto& app : impl_->pendingApps) {
+            auto rit = impl_->pendingRecency.find(toLowerW(app.path));
+            if (rit != impl_->pendingRecency.end() && rit->second > app.launchCount) {
+                app.launchCount = rit->second;
+            }
+        }
+        std::sort(impl_->pendingApps.begin(), impl_->pendingApps.end(),
+                  [](const AppEntry& a, const AppEntry& b) {
+                      if (a.launchCount != b.launchCount) return a.launchCount > b.launchCount;
+                      return toLowerW(a.name) < toLowerW(b.name);
+                  });
+
+        oldIcons.swap(impl_->ownedIcons);
+        impl_->apps = std::move(impl_->pendingApps);
+        impl_->ownedIcons = std::move(impl_->pendingIcons);
+        impl_->recency = std::move(impl_->pendingRecency);
+        impl_->pendingApps.clear();
+        impl_->pendingIcons.clear();
+        impl_->pendingRecency.clear();
+        impl_->lastScanSig = impl_->pendingSig;
+        impl_->hasLastScanSig = true;
+        impl_->hasPending = false;
+        impl_->ready.store(true, std::memory_order_release);
+    }
+    for (HICON h : oldIcons) {
+        if (h) DestroyIcon(h);
+    }
+    return true;
 }
 
 bool AppIndexService::isReady() const {

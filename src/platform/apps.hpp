@@ -26,10 +26,17 @@ public:
     void start(ReadyCallback onReady = {});
     void stop();
 
-    // Trigger an async rescan (e.g. after installing a new app).
+    // Trigger an async full rescan (non-blocking; coalesces with any in-flight scan).
     void rescanAsync();
 
-    // True once the first scan has completed.
+    // Trigger an async rescan only if the Start Menu .lnk signature changed (non-blocking).
+    void rescanIfChangedAsync();
+
+    // Apply completed background scan results on the UI thread before refreshing state.apps.
+    // Returns true if new scan results were swapped in (caller should clear icon cache).
+    bool applyPendingScan();
+
+    // True once the first scan has been applied.
     bool isReady() const;
 
     // Returns fuzzy-matched apps, '>' commands, or '=' math result (up to maxResults).
