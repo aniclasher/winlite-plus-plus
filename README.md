@@ -10,13 +10,13 @@ A lightweight, native **C++20** desktop shell for **Windows 10/11** built with *
 
 ## Download & Install
 
-1. Download **`WinLitePP-Setup-1.2.2.exe`** (and optional `.sha256` checksum) from [GitHub Releases](https://github.com/aniclasher/winlite-plus-plus/releases/latest).
+1. Download **`WinLitePP-Setup-1.2.3.exe`** (and optional `.sha256` checksum) from [GitHub Releases](https://github.com/aniclasher/winlite-plus-plus/releases/latest).
 2. Double-click the setup file and follow the wizard — **no admin rights or scripts required**.
 
 - **Default install location**: `%LOCALAPPDATA%\Programs\WinLitePP`
 - **Included files**: `winlite-pp.exe`, `winlite-pp-hook.dll`, `README.md`, `Uninstall.exe`
 - **Start on sign-in**: Enabled by default in setup (sets instant zero-delay startup). Toggle it **ON/OFF anytime** right inside **Control Center → Autostart** or by typing `>startup` in the Launcher.
-- **Silent install**: `WinLitePP-Setup-1.2.2.exe /S` (optional custom directory: `/D=C:\Custom\Path`)
+- **Silent install**: `WinLitePP-Setup-1.2.3.exe /S` (optional custom directory: `/D=C:\Custom\Path`)
 - **Uninstall**: Via Windows **Settings → Apps → WinLite++** or `Uninstall.exe` (`/S` for silent). User configuration in `%USERPROFILE%\.config\winlite-pp` is preserved by default (and never deleted in silent mode).
 
 ## Highlights
@@ -109,4 +109,4 @@ cmake --build build
 
 Output: `build\winlite-pp.exe` and `build\winlite-pp-hook.dll`
 
-To package the NSIS setup executable locally, run `installer\build-installer.ps1 -Version 1.2.2`.
+To package the NSIS setup executable locally, run `installer\build-installer.ps1 -Version 1.2.3`.

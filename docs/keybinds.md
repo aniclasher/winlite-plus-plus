@@ -316,14 +316,14 @@ WinLite++ does **not** log failed `RegisterHotKey` calls — if another applicat
 
 ### `Win` Key Shortcuts & Fullscreen Caveats
 - **Hook safety bypass:** If WinLite++'s UI thread stalls for more than `1500` ms, `LowLevelKeyboardProc` automatically bypasses interception so keyboard input never freezes.
-- **Fullscreen games & videos:** While hidden for a fullscreen app (`autoHideFullscreen: true`), `WH_KEYBOARD_LL` stops intercepting `Alt+Tab`, bare `Win`, `Win+S/A/N/X`, `Win+Shift+D`, and `Win+1..9` so games keep native controls. `Alt+Shift+S`, `Alt+Shift+Q`, `Win+Shift+T` (tiling toggle), and `Win+Shift+1/2/3` remain active.
+- **Fullscreen games & videos:** While hidden for a fullscreen app (`autoHideFullscreen: true`), `WH_KEYBOARD_LL` stops intercepting bare `Win`, `Win+S/A/N/X`, `Win+Shift+D`, and `Win+1..9` so games keep native controls. Custom `Alt+Tab`, `Alt+Shift+S`, `Alt+Shift+Q`, `Win+Shift+T` (tiling toggle), and `Win+Shift+1/2/3` remain active.
 - **Elevated windows block Medium-IL hooks:** Without elevation, Windows UIPI prevents `WH_KEYBOARD_LL` from seeing keypresses while an administrator window or Task Manager is focused. `RegisterHotKey` bindings still work, or you can run WinLite++ elevated (via the scheduled logon task; see [User Guide](guide.md)).
 
 ### `Alt+Tab` or `Win` Key Over Task Manager / Elevated Windows
 - Keep `"enableTaskbarHookDll": true` and make sure `winlite-pp-hook.dll` sits alongside `winlite-pp.exe`.
 - On **Windows 10 (builds 14393–19045)**, the Explorer hook uses both `WH_GETMESSAGE` (`SC_TASKLIST`, `WM_HOTKEY` for `Alt+Tab`, `SC_NEXTWINDOW` / `SC_PREVWINDOW`) and a COM vtable patch on `IImmersiveLauncher10RS::ShowStartView`.
 - On **Windows 11 (build 22000+)**, the `ShowStartView` vtable patch is intentionally skipped because Windows 11 uses a different Start hotkey path (`ShellRegisterHotKey`), while message-hook interception remains active.
-- If `Alt+Tab` falls back to Windows' native switcher, ensure `"customAltTab": true` and you are not in fullscreen mode.
+- If `Alt+Tab` falls back to Windows' native switcher, ensure `"customAltTab": true`.
 
 ### Checking Diagnostics Logs
 Set `"diagnosticsLog": true` in `shell.json` and restart WinLite++. WinLite++ writes live trace messages to the Windows debugger stream via **`OutputDebugStringW`** (there is no log file on disk). View them with **Sysinternals DebugView** (capture Win32) or a debugger attached to `winlite-pp.exe` / `explorer.exe`.
