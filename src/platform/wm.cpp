@@ -47,7 +47,7 @@ namespace {
 
 constexpr UINT kSettleDelayMs = 150;
 constexpr UINT kDebounceDelayMs = 40;
-constexpr UINT kMinMaxTimeoutMs = 15;
+constexpr UINT kMinMaxTimeoutMs = 50;
 
 std::atomic<WmService*> g_activeWm{nullptr};
 
@@ -216,10 +216,11 @@ bool isIgnoredFullscreenWindow(HWND hwnd, const std::wstring& clsLower) {
     if (isIgnoredShellClassLower(clsLower)) return true;
 
     // Do not blindly ignore Windows.UI.Core.CoreWindow — UWP fullscreen apps/video players use it.
-    // Only ignore CoreWindows owned by Windows shell hosts.
+    // Ignore CoreWindows owned by Windows shell hosts, or where the process cannot be queried
+    // (protected/elevated shell hosts like LockApp/TextInputHost).
     if (clsLower == L"windows.ui.core.corewindow") {
         std::wstring exe = getProcessBasenameLower(hwnd);
-        if (isShellHostExeLower(exe)) return true;
+        if (exe.empty() || isShellHostExeLower(exe)) return true;
     }
     return false;
 }
@@ -243,7 +244,7 @@ bool isUserExcluded(const std::wstring& clsLower,
     return false;
 }
 
-bool isStandardMaximizedWindow(HWND hwnd, const RECT& wr, const RECT& mr, bool clientCovers) {
+bool isStandardMaximizedWindow(HWND hwnd, const RECT& wr, const RECT& mr, const RECT& work, bool clientCovers) {
     if (!IsZoomed(hwnd)) return false;
 
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -262,6 +263,16 @@ bool isStandardMaximizedWindow(HWND hwnd, const RECT& wr, const RECT& mr, bool c
 
     if (isOverlappedFramed && hasMaximizeOverhang) return true;
     if (hasCaption && !clientCovers) return true;
+
+    // When rcWork == rcMonitor (e.g., taskbar hidden and AppBar not yet active),
+    // a zoomed overlapped window (even with custom caption/WM_NCCALCSIZE) is
+    // maximized, not fullscreen.
+    const bool workDiffers = work.left   > mr.left   + 1 ||
+                             work.top    > mr.top    + 1 ||
+                             work.right  < mr.right  - 1 ||
+                             work.bottom < mr.bottom - 1;
+    if (!workDiffers && isOverlappedFramed) return true;
+
     return false;
 }
 
@@ -291,6 +302,13 @@ bool detectWindowFullscreen(HWND hwnd,
     std::wstring clsLower = getWindowClassLower(hwnd);
     if (isIgnoredFullscreenWindow(hwnd, clsLower)) return false;
 
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    const bool isAppWindow = (exStyle & WS_EX_APPWINDOW) != 0;
+    const bool isOverlayExStyle =
+        ((exStyle & WS_EX_NOACTIVATE) != 0) ||
+        ((exStyle & WS_EX_TRANSPARENT) != 0) ||
+        (((exStyle & WS_EX_TOOLWINDOW) != 0) && !isAppWindow);
+
     outMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     if (!outMon) return false;
 
@@ -315,6 +333,10 @@ bool detectWindowFullscreen(HWND hwnd,
         }
     }
 
+    // Never let click-through / no-activate / tool overlays latch stickyFullscreen
+    // via bounds coverage, which would freeze both tiling and AppBar reservation.
+    if (isOverlayExStyle) return false;
+
     // Signal B: Window visible bounds cover rcMonitor within tolerance and it is NOT
     // a standard overlapped maximized window (matches sysinfo.cpp:303-390).
     const RECT& mr = outMi.rcMonitor;
@@ -332,7 +354,7 @@ bool detectWindowFullscreen(HWND hwnd,
     // A standard overlapped maximized window (caption + thickframe, non-popup,
     // with 4-sided maximize overhang or visible title bar) is never fullscreen,
     // even if workDiffers is true while the window's bounds lag behind an AppBar update.
-    if (isStandardMaximizedWindow(hwnd, outWr, mr, clientCovers)) {
+    if (isStandardMaximizedWindow(hwnd, outWr, mr, outMi.rcWork, clientCovers)) {
         return false;
     }
 
@@ -371,7 +393,7 @@ bool isTileableWindow(HWND hwnd, DWORD ownPid, const WmConfig& cfg, bool& outIsM
     // are typically hosted inside ApplicationFrameWindow.
     if (clsLower == L"windows.ui.core.corewindow") {
         std::wstring exe = getProcessBasenameLower(hwnd);
-        if (isShellHostExeLower(exe)) return false;
+        if (exe.empty() || isShellHostExeLower(exe)) return false;
     }
 
     if (!cfg.excludeClasses.empty() || !cfg.excludeExes.empty()) {
@@ -441,8 +463,12 @@ bool clampToMinMaxInfo(HWND hwnd,
         kMinMaxTimeoutMs,
         &result);
     if (!ok) {
-        // Window did not respond quickly; skip rather than stalling compositor or clipping.
-        return false;
+        const DWORD err = GetLastError();
+        // If UIPI blocked the query (elevated window) or the window is hung, skip it.
+        // On a transient timeout for a responsive app, fall back to default SM_C*MINTRACK.
+        if (err != ERROR_TIMEOUT || IsHungAppWindow(hwnd)) {
+            return false;
+        }
     }
 
     int targetW = rectWidth(inOutTarget);
@@ -1504,8 +1530,13 @@ struct WmService::Impl {
                                        getWindowVisibleBounds(hwnd, curExt, curWr);
 
                 if (gotBounds) {
-                    const bool stillCoversMon = rectCovers(curExt, curMi.rcMonitor, cfg.fullscreenTolPx) ||
-                                                rectCovers(curWr, curMi.rcMonitor, cfg.fullscreenTolPx);
+                    RECT curClient{};
+                    const bool hasClient = getClientScreenRect(hwnd, curClient);
+                    const bool clientCovers = hasClient && rectCovers(curClient, curMi.rcMonitor, cfg.fullscreenTolPx);
+                    const bool extCovers = rectCovers(curExt, curMi.rcMonitor, cfg.fullscreenTolPx);
+                    const bool wrCovers = rectCovers(curWr, curMi.rcMonitor, cfg.fullscreenTolPx);
+                    const bool stillCoversMon = (extCovers || (wrCovers && clientCovers)) &&
+                                                !isStandardMaximizedWindow(hwnd, curWr, curMi.rcMonitor, curMi.rcWork, clientCovers);
                     const bool matchesTileRect = prevIt->second.hasLastTiledVisibleRect &&
                                                  rectApproxEqual(curExt, prevIt->second.lastTiledVisibleRect, 4);
                     if (stillCoversMon || matchesTileRect) {
@@ -1556,7 +1587,7 @@ struct WmService::Impl {
                 continue;
             }
 
-            if (isMaximized) {
+            if (isMaximized && cfg.respectMaximized) {
                 ClassifiedWin cw;
                 cw.hwnd = hwnd;
                 cw.mon = mon;
@@ -1683,8 +1714,9 @@ struct WmService::Impl {
                     tileableHwnds.push_back(h);
                 }
             }
-            tileableHwnds.erase(std::remove_if(tileableHwnds.begin(), tileableHwnds.end(), [](HWND h) {
-                return !IsWindow(h) || IsHungAppWindow(h) || IsIconic(h) || IsZoomed(h) || getDwmCloaked(h) != 0;
+            tileableHwnds.erase(std::remove_if(tileableHwnds.begin(), tileableHwnds.end(), [&](HWND h) {
+                if (!IsWindow(h) || IsHungAppWindow(h) || IsIconic(h) || getDwmCloaked(h) != 0) return true;
+                return cfg.respectMaximized && IsZoomed(h);
             }), tileableHwnds.end());
             if (tileableHwnds.empty()) continue;
 
@@ -1713,9 +1745,15 @@ struct WmService::Impl {
                     }
                 }
 
-                // If maximized while respectMaximized == false, restore to normal state first?
-                // Respect spec: avoid destructive ops; never call SW_HIDE or mutate styles.
-                if (IsZoomed(h)) continue;
+                // When respectMaximized is false, restore asynchronously and let the next
+                // debounce tick tile the window cleanly without fighting restore animation.
+                if (IsZoomed(h)) {
+                    if (!cfg.respectMaximized) {
+                        ShowWindowAsync(h, SW_RESTORE);
+                        scheduleDebounce();
+                    }
+                    continue;
+                }
 
                 const DwmInsets ins = getDwmInsets(h);
                 RECT target = adjustForDwmMargins(desiredRects[i], ins);
@@ -1751,9 +1789,14 @@ struct WmService::Impl {
         }
 
         // Atomic compositor commit via BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos.
+        // Note: SWP_ASYNCWINDOWPOS is invalid for DeferWindowPos (fails with ERROR_INVALID_PARAMETER);
+        // keep it only for the per-window SetWindowPos fallback.
         if (!ops.empty()) {
-            constexpr UINT kSwpFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            constexpr UINT kDwpFlags = SWP_NOZORDER | SWP_NOACTIVATE;
+            constexpr UINT kSwpFallbackFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
             std::vector<PlacementOp> fallbackOps;
+            std::vector<const PlacementOp*> succeededOps;
+            succeededOps.reserve(ops.size());
 
             HDWP hdwp = BeginDeferWindowPos(static_cast<int>(ops.size()));
             if (!hdwp) {
@@ -1773,12 +1816,13 @@ struct WmService::Impl {
                         op.target.top,
                         rectWidth(op.target),
                         rectHeight(op.target),
-                        kSwpFlags);
+                        kDwpFlags);
                     if (!next) {
                         // On failure, MSDN specifies hdwp is invalidated and must NOT be passed to EndDeferWindowPos.
+                        // Requeue ALL ops (not just from index i) so earlier deferred moves are not lost.
                         hdwp = nullptr;
                         failed = true;
-                        fallbackOps.insert(fallbackOps.end(), ops.begin() + static_cast<ptrdiff_t>(i), ops.end());
+                        fallbackOps = ops;
                         break;
                     }
                     hdwp = next;
@@ -1789,6 +1833,12 @@ struct WmService::Impl {
                     if (deferredCount > 0) {
                         if (!EndDeferWindowPos(hdwp)) {
                             fallbackOps = ops;
+                        } else {
+                            for (const auto& op : ops) {
+                                if (IsWindow(op.hwnd) && !IsHungAppWindow(op.hwnd)) {
+                                    succeededOps.push_back(&op);
+                                }
+                            }
                         }
                     } else {
                         EndDeferWindowPos(hdwp);
@@ -1798,22 +1848,26 @@ struct WmService::Impl {
 
             for (const auto& op : fallbackOps) {
                 if (!IsWindow(op.hwnd) || IsHungAppWindow(op.hwnd)) continue;
-                SetWindowPos(
-                    op.hwnd,
-                    nullptr,
-                    op.target.left,
-                    op.target.top,
-                    rectWidth(op.target),
-                    rectHeight(op.target),
-                    kSwpFlags);
+                if (SetWindowPos(
+                        op.hwnd,
+                        nullptr,
+                        op.target.left,
+                        op.target.top,
+                        rectWidth(op.target),
+                        rectHeight(op.target),
+                        kSwpFallbackFlags)) {
+                    succeededOps.push_back(&op);
+                }
             }
 
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (const auto& op : ops) {
-                auto it = tracked_.find(op.hwnd);
-                if (it != tracked_.end()) {
-                    it->second.lastTiledVisibleRect = op.visibleTarget;
-                    it->second.hasLastTiledVisibleRect = true;
+            if (!succeededOps.empty()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (const PlacementOp* op : succeededOps) {
+                    auto it = tracked_.find(op->hwnd);
+                    if (it != tracked_.end()) {
+                        it->second.lastTiledVisibleRect = op->visibleTarget;
+                        it->second.hasLastTiledVisibleRect = true;
+                    }
                 }
             }
         }
