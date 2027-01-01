@@ -417,8 +417,11 @@ struct ShellApp {
     HWND passiveHwnd = nullptr;
     HWND dockHwnd    = nullptr;
     HWND dashHwnd    = nullptr;
+    HWND dockAppBarHwnd = nullptr;
     bool appBarRegistered = false;
     RECT lastAppBarRc{};
+    bool dockAppBarRegistered = false;
+    RECT lastDockAppBarRc{};
 
     // Graphics
     GraphicsDevice gfx;
@@ -661,6 +664,14 @@ int expectedPrimaryBarLeft(const ShellApp& app) {
         std::max(36.0f, app.state.config.barWidth)));
 }
 
+int expectedPrimaryDockRight(const ShellApp& app) {
+    if (!app.state.config.dockEnabled || app.state.config.dockAutoHide) return 0;
+    const float slot = std::clamp(app.state.config.dockIconSize, 28.0f, 56.0f);
+    const float dockW = slot + 20.0f;
+    return static_cast<int>(std::round(
+        geom::effectiveBorderThickness(app.state.config, false) + dockW));
+}
+
 void nudgeZoomedWindowsOutFromBar(ShellApp& app) {
     if (!app.state.config.reserveWorkArea || !app.state.shellVisible || app.state.fullscreenHidden) {
         return;
@@ -675,10 +686,12 @@ void nudgeZoomedWindowsOutFromBar(ShellApp& app) {
 
     const int minLeft = mi.rcMonitor.left + expectedPrimaryBarLeft(app);
     const int t = static_cast<int>(std::round(geom::effectiveBorderThickness(app.state.config, false)));
+    const int dockRight = expectedPrimaryDockRight(app);
+    const int maxRight = mi.rcMonitor.right - std::max(t, dockRight);
     RECT targetWork = mi.rcWork;
     if (targetWork.left < minLeft) targetWork.left = minLeft;
     if (targetWork.top < mi.rcMonitor.top + t) targetWork.top = mi.rcMonitor.top + t;
-    if (targetWork.right > mi.rcMonitor.right - t) targetWork.right = mi.rcMonitor.right - t;
+    if (targetWork.right > maxRight) targetWork.right = maxRight;
     if (targetWork.bottom > mi.rcMonitor.bottom - t) targetWork.bottom = mi.rcMonitor.bottom - t;
 
     struct Ctx {
@@ -686,7 +699,8 @@ void nudgeZoomedWindowsOutFromBar(ShellApp& app) {
         HMONITOR primaryMon;
         RECT work;
         DWORD ownPid;
-    } ctx{ &app, primaryMon, targetWork, GetCurrentProcessId() };
+        bool checkRight;
+    } ctx{ &app, primaryMon, targetWork, GetCurrentProcessId(), dockRight > 0 };
 
     EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
         auto* c = reinterpret_cast<Ctx*>(lp);
@@ -714,8 +728,10 @@ void nudgeZoomedWindowsOutFromBar(ShellApp& app) {
             extRc = winRc;
         }
 
-        // Already clear of the left bar? Leave it untouched
-        if (extRc.left >= c->work.left - 2) return TRUE;
+        // Already clear of the left bar (and pinned right dock, if active)? Leave it untouched
+        const bool overlapsLeft = extRc.left < c->work.left - 2;
+        const bool overlapsRight = c->checkRight && (extRc.right > c->work.right + 2);
+        if (!overlapsLeft && !overlapsRight) return TRUE;
 
         const int padL = extRc.left - winRc.left;
         const int padT = extRc.top - winRc.top;
@@ -739,19 +755,124 @@ bool primaryWorkAreaLostBar(const ShellApp& app) {
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(primaryMon, &mi)) return false;
-    return mi.rcWork.left < (mi.rcMonitor.left + expectedPrimaryBarLeft(app) - 1);
+    if (mi.rcWork.left < (mi.rcMonitor.left + expectedPrimaryBarLeft(app) - 1)) {
+        return true;
+    }
+    const int dockRight = expectedPrimaryDockRight(app);
+    if (dockRight > 0 && mi.rcWork.right > (mi.rcMonitor.right - dockRight + 1)) {
+        return true;
+    }
+    return false;
 }
 
-void updateAppBarPos(ShellApp& app, bool force = false) {
+void updateAppBarPos(ShellApp& app, bool force = false);
+
+LRESULT CALLBACK DockAppBarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_app && msg == WM_APP_APPBAR && wp == ABN_POSCHANGED) {
+        updateAppBarPos(*g_app);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void ensureDockAppBarHwnd(ShellApp& app) {
+    if (app.dockAppBarHwnd && IsWindow(app.dockAppBarHwnd)) return;
+    static constexpr wchar_t kDockAppBarClass[] = L"WinLitePPDockAppBarWnd";
+    static bool s_registered = false;
+    if (!s_registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DockAppBarWndProc;
+        wc.hInstance = app.hInstance;
+        wc.lpszClassName = kDockAppBarClass;
+        RegisterClassExW(&wc);
+        s_registered = true;
+    }
+    app.dockAppBarHwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kDockAppBarClass, L"WinLitePPDockAppBar",
+        WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, app.hInstance, nullptr);
+}
+
+void unregisterDockAppBar(ShellApp& app) {
+    if (!app.dockAppBarRegistered || !app.dockAppBarHwnd) return;
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = app.dockAppBarHwnd;
+    SHAppBarMessage(ABM_REMOVE, &abd);
+    app.dockAppBarRegistered = false;
+    app.lastDockAppBarRc = {};
+}
+
+void updateDockAppBarPos(ShellApp& app, bool force = false) {
+    const int rightReserve = expectedPrimaryDockRight(app);
+    if (!app.state.config.reserveWorkArea || rightReserve <= 0) {
+        unregisterDockAppBar(app);
+        return;
+    }
+    ensureDockAppBarHwnd(app);
+    if (!app.dockAppBarHwnd) return;
+
+    if (!app.dockAppBarRegistered) {
+        APPBARDATA abd{};
+        abd.cbSize = sizeof(abd);
+        abd.hWnd = app.dockAppBarHwnd;
+        abd.uCallbackMessage = WM_APP_APPBAR;
+        if (!SHAppBarMessage(ABM_NEW, &abd)) return;
+        app.dockAppBarRegistered = true;
+        app.lastDockAppBarRc = {};
+        force = true;
+    }
+
+    HMONITOR primaryMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT mr{ 0, 0, static_cast<LONG>(std::round(app.state.monitorW)), static_cast<LONG>(std::round(app.state.monitorH)) };
+    if (GetMonitorInfoW(primaryMon, &mi)) {
+        mr = mi.rcMonitor;
+    }
+
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = app.dockAppBarHwnd;
+    abd.uEdge = ABE_RIGHT;
+    abd.rc = RECT{ mr.right - rightReserve, mr.top, mr.right, mr.bottom };
+    SHAppBarMessage(ABM_QUERYPOS, &abd);
+    abd.rc.left = abd.rc.right - rightReserve;
+
+    const bool rcChanged = (abd.rc.left != app.lastDockAppBarRc.left ||
+                            abd.rc.top != app.lastDockAppBarRc.top ||
+                            abd.rc.right != app.lastDockAppBarRc.right ||
+                            abd.rc.bottom != app.lastDockAppBarRc.bottom);
+    const bool lostRight = GetMonitorInfoW(primaryMon, &mi) &&
+                           (mi.rcWork.right > (mr.right - rightReserve + 1));
+    if (force || rcChanged || lostRight) {
+        SHAppBarMessage(ABM_SETPOS, &abd);
+        app.lastDockAppBarRc = abd.rc;
+    }
+}
+
+void updateAppBarPos(ShellApp& app, bool force) {
     if (!app.appBarRegistered || !app.msgHwnd) return;
-    int leftReserve = expectedPrimaryBarLeft(app);
-    int mh = static_cast<int>(std::round(app.state.monitorH));
+    static bool s_inUpdateAppBar = false;
+    if (s_inUpdateAppBar) return;
+    s_inUpdateAppBar = true;
+    struct ReentryGuard { bool& f; ~ReentryGuard() { f = false; } } guard{ s_inUpdateAppBar };
+
+    const int leftReserve = expectedPrimaryBarLeft(app);
+
+    HMONITOR primaryMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT mr{ 0, 0, static_cast<LONG>(std::round(app.state.monitorW)), static_cast<LONG>(std::round(app.state.monitorH)) };
+    if (GetMonitorInfoW(primaryMon, &mi)) {
+        mr = mi.rcMonitor;
+    }
 
     APPBARDATA abd{};
     abd.cbSize = sizeof(abd);
     abd.hWnd = app.msgHwnd;
     abd.uEdge = ABE_LEFT;
-    abd.rc = RECT{ 0, 0, leftReserve, mh };
+    abd.rc = RECT{ mr.left, mr.top, mr.left + leftReserve, mr.bottom };
     SHAppBarMessage(ABM_QUERYPOS, &abd);
     abd.rc.right = abd.rc.left + leftReserve;
 
@@ -759,10 +880,13 @@ void updateAppBarPos(ShellApp& app, bool force = false) {
                             abd.rc.top != app.lastAppBarRc.top ||
                             abd.rc.right != app.lastAppBarRc.right ||
                             abd.rc.bottom != app.lastAppBarRc.bottom);
-    if (force || rcChanged || primaryWorkAreaLostBar(app)) {
+    const bool lostLeft = GetMonitorInfoW(primaryMon, &mi) &&
+                          (mi.rcWork.left < (mr.left + leftReserve - 1));
+    if (force || rcChanged || lostLeft) {
         SHAppBarMessage(ABM_SETPOS, &abd);
         app.lastAppBarRc = abd.rc;
     }
+    updateDockAppBarPos(app, force);
     app.wm.onWorkAreaChanged();
 }
 
@@ -784,6 +908,7 @@ void registerAppBar(ShellApp& app) {
 }
 
 void unregisterAppBar(ShellApp& app) {
+    unregisterDockAppBar(app);
     if (!app.appBarRegistered || !app.msgHwnd) return;
     APPBARDATA abd{};
     abd.cbSize = sizeof(abd);
@@ -2207,6 +2332,13 @@ void dispatchAction(ShellApp& app, const Action& a) {
             syncHookFlags(app);
             app.wm.updateConfig(buildWmConfig(app.state.config));
             syncWmStatus(app);
+            if (app.state.config.reserveWorkArea && app.state.shellVisible && !app.state.fullscreenHidden) {
+                registerAppBar(app);
+                updateAppBarPos(app, true);
+                nudgeZoomedWindowsOutFromBar(app);
+            } else {
+                unregisterAppBar(app);
+            }
             resizeStaticSurfaces(app);
             triggerAsyncWallpaperExtract(app, true);
             break;
@@ -2541,6 +2673,10 @@ void dispatchAction(ShellApp& app, const Action& a) {
             app.state.config.hideTaskbar = app.state.taskbarHidden;
             syncHookFlags(app);
             saveConfig(app.state.config);
+            if (app.state.config.reserveWorkArea && app.state.shellVisible && !app.state.fullscreenHidden) {
+                updateAppBarPos(app, true);
+                nudgeZoomedWindowsOutFromBar(app);
+            }
             pushToastInternal(app, L"Windows Taskbar",
                               app.state.taskbarHidden ? L"Taskbar hidden (Win key opens Launcher; auto-restores on exit)" : L"Taskbar visible",
                               ToastKind::Info, 3000);
@@ -3890,6 +4026,9 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         app.wm.onExplorerRestarted();
         pinShellWindowsToAllDesktops(app);
         app.appBarRegistered = false;
+        app.lastAppBarRc = {};
+        app.dockAppBarRegistered = false;
+        app.lastDockAppBarRc = {};
         if (app.state.config.reserveWorkArea && app.state.shellVisible && !app.state.fullscreenHidden) {
             registerAppBar(app);
         }
@@ -4573,9 +4712,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
             if (mi.dwFlags & MONITORINFOF_PRIMARY) {
                 const int t = static_cast<int>(std::round(geom::effectiveBorderThickness(app.state.config, false)));
                 const int bw = static_cast<int>(std::round(std::max(36.0f, app.state.config.barWidth)));
+                const int dockRight = expectedPrimaryDockRight(app);
                 const int minLeft = mi.rcMonitor.left + t + bw;
                 const int minTop = mi.rcMonitor.top + t;
-                const int maxRight = mi.rcMonitor.right - t;
+                const int maxRight = mi.rcMonitor.right - std::max(t, dockRight);
                 const int maxBottom = mi.rcMonitor.bottom - t;
                 if (rc.left < minLeft) rc.left = minLeft;
                 if (rc.top < minTop) rc.top = minTop;
@@ -4779,6 +4919,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     if (app.drawerHwnd)  DestroyWindow(app.drawerHwnd);
     if (app.barHwnd)     DestroyWindow(app.barHwnd);
     if (app.frameHwnd)   DestroyWindow(app.frameHwnd);
+    if (app.dockAppBarHwnd) DestroyWindow(app.dockAppBarHwnd);
     if (app.msgHwnd)     DestroyWindow(app.msgHwnd);
 
     if (app.paceTimer) {
