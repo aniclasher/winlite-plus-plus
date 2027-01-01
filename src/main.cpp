@@ -21,6 +21,7 @@
 #include "platform/power.hpp"
 #include "platform/sysinfo.hpp"
 #include "platform/tray.hpp"
+#include "platform/wm.hpp"
 #include "platform/workspaces.hpp"
 
 #include <dwmapi.h>
@@ -53,11 +54,13 @@ constexpr wchar_t kBarClass[]      = L"WinLitePPBarWnd";
 constexpr wchar_t kDrawerClass[]   = L"WinLitePPDrawerWnd";
 constexpr wchar_t kPassiveClass[]  = L"WinLitePPPassiveWnd";
 constexpr wchar_t kDockClass[]     = L"WinLitePPDockWnd";
+constexpr wchar_t kDashClass[]     = L"WinLitePPDashWnd";
 
 constexpr UINT_PTR kTimerMetrics        = 1;
 constexpr UINT_PTR kTimerEdge           = 2;
 constexpr UINT_PTR kTimerRefreshWins    = 3;
 constexpr UINT_PTR kTimerShellBootBurst = 4;
+constexpr UINT_PTR kTimerWmSettle       = 5;
 
 constexpr UINT WM_APP_AUDIO            = WM_APP + 1;
 constexpr UINT WM_APP_WORKSPACES       = WM_APP + 2;
@@ -75,6 +78,9 @@ constexpr UINT WM_APP_WIN_COMBO        = WM_APP + 13;
 constexpr UINT WM_APP_NETWORKS_READY   = WM_APP + 14;
 constexpr UINT WM_APP_FULLSCREEN_CHECK = WM_APP + 15;
 constexpr UINT WM_APP_SHELL_BOOT_HIDE  = WM_APP + 16;
+constexpr UINT WM_APP_WM_STATE         = WM_APP + 17;
+constexpr UINT WM_APP_TILING_TOGGLE    = WM_APP + 18;
+constexpr UINT WM_APP_DESKTOP_SWITCH   = WM_APP + 19;
 
 constexpr int kHotkeyLauncher        = 101;
 constexpr int kHotkeyDashboard       = 102;
@@ -87,6 +93,7 @@ constexpr int kHotkeyFocusTray       = 108;
 constexpr int kHotkeyControlCenterA  = 109;
 constexpr int kHotkeyLauncherS       = 110;
 constexpr int kHotkeyAltTabSticky    = 111;
+constexpr int kHotkeyToggleTiling    = 112;
 constexpr int kHotkeyDesktopBase     = 120; // 120..128 for Alt+1..9
 
 constexpr ULONG_PTR kCopyDataCmdId   = 0xCAE10001;
@@ -109,6 +116,10 @@ std::atomic<bool> g_hookWinDown{ false };
 std::atomic<bool> g_hookWinComboUsed{ false };
 std::atomic<bool> g_hookAltDown{ false };
 std::atomic<bool> g_hookFullscreenHidden{ false };
+std::atomic<UINT> g_hookToggleTilingMods{ MOD_WIN | MOD_SHIFT };
+std::atomic<UINT> g_hookToggleTilingVk{ 'T' };
+std::atomic<bool> g_hookToggleTilingDown{ false };
+std::atomic<uint8_t> g_hookDesktopSwitchDown{ 0 };
 std::atomic<bool> g_fsAutoHideEnabled{ true };
 std::atomic<bool> g_fsCheckPending{ false };
 std::atomic<HWND> g_fsEventMsgHwnd{ nullptr };
@@ -221,6 +232,54 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
     // While hidden for a fullscreen app, let Windows handle Alt+Tab and Win-key shortcuts
     // natively so games/video players never get trapped or interrupted.
     const bool fsHidden = g_hookFullscreenHidden.load(std::memory_order_relaxed);
+
+    // Always intercept Win+Shift+1/2/3 desktop switching and the tiling toggle hotkey
+    // (when bound with MOD_WIN) even while hidden for fullscreen apps.
+    if (target) {
+        const UINT ttMods = g_hookToggleTilingMods.load(std::memory_order_relaxed);
+        const UINT ttVk   = g_hookToggleTilingVk.load(std::memory_order_relaxed);
+        if (isUp && ttVk != 0 && vk == ttVk) {
+            g_hookToggleTilingDown.store(false, std::memory_order_relaxed);
+        }
+        if (isUp && vk >= '1' && vk <= '3') {
+            const uint8_t bit = static_cast<uint8_t>(1u << (vk - '1'));
+            g_hookDesktopSwitchDown.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_relaxed);
+        }
+        if (isDown) {
+            const bool winHeldNow   = g_hookWinDown.load(std::memory_order_relaxed) ||
+                                      ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                                      ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+            const bool shiftHeldNow = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool ctrlHeldNow  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool altHeldNow   = g_hookAltDown.load(std::memory_order_relaxed) ||
+                                      ((kbd->flags & LLKHF_ALTDOWN) != 0) ||
+                                      ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+
+            if (winHeldNow && shiftHeldNow && !ctrlHeldNow && !altHeldNow &&
+                vk >= '1' && vk <= '3') {
+                const uint8_t bit = static_cast<uint8_t>(1u << (vk - '1'));
+                g_hookWinComboUsed.store(true, std::memory_order_relaxed);
+                if ((g_hookDesktopSwitchDown.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+                    sendMaskKey();
+                    PostMessageW(target, WM_APP_DESKTOP_SWITCH, static_cast<WPARAM>(vk - '1'), 0);
+                }
+                return 1;
+            }
+
+            if ((ttMods & MOD_WIN) != 0 && ttVk != 0 && vk == ttVk &&
+                winHeldNow &&
+                shiftHeldNow == ((ttMods & MOD_SHIFT) != 0) &&
+                ctrlHeldNow  == ((ttMods & MOD_CONTROL) != 0) &&
+                altHeldNow   == ((ttMods & MOD_ALT) != 0)) {
+                g_hookWinComboUsed.store(true, std::memory_order_relaxed);
+                if (!g_hookToggleTilingDown.exchange(true, std::memory_order_relaxed)) {
+                    sendMaskKey();
+                    PostMessageW(target, WM_APP_TILING_TOGGLE, 0, 0);
+                }
+                return 1;
+            }
+        }
+    }
 
     // Custom desktop-linked Alt+Tab / Alt+Shift+Tab / Ctrl+Alt+Tab
     if (!fsHidden && vk == VK_TAB && isDown && target && g_hookCustomAltTab.load(std::memory_order_relaxed)) {
@@ -345,7 +404,9 @@ struct ShellApp {
     HWND drawerHwnd  = nullptr;
     HWND passiveHwnd = nullptr;
     HWND dockHwnd    = nullptr;
+    HWND dashHwnd    = nullptr;
     bool appBarRegistered = false;
+    RECT lastAppBarRc{};
 
     // Graphics
     GraphicsDevice gfx;
@@ -354,10 +415,13 @@ struct ShellApp {
     DrawSurface drawerSurface;
     DrawSurface passiveSurface;
     DrawSurface dockSurface;
+    DrawSurface dashSurface;
 
     // Platform services
     AudioService audio;
     WorkspaceService workspaces;
+    WmService wm;
+    GUID lastDesktopId{};
     SysInfoService sysinfo;
     AppIndexService apps;
     PowerService power;
@@ -389,6 +453,7 @@ struct ShellApp {
     bool dirtyDrawer  = false;
     bool dirtyPassive = false;
     bool dirtyDock    = false;
+    bool dirtyDash    = false;
     bool animating    = false;
     bool quitting     = false;
     bool barMouseTracked    = false;
@@ -397,6 +462,11 @@ struct ShellApp {
     bool dockForceReveal    = false;
     uint64_t dockRevealHoverMs = 0;
     uint64_t dockLeaveMs    = 0;
+    bool dashMouseTracked   = false;
+    bool dashForceReveal    = false;
+    bool dashForceHideOnDesktop = false;
+    uint64_t dashRevealHoverMs = 0;
+    uint64_t dashLeaveMs    = 0;
     uint64_t lastWeatherRefreshMs = 0;
     bool barKbFocusActive   = false;
 
@@ -404,20 +474,23 @@ struct ShellApp {
     uint64_t lastDeactivateMs = 0;
     DrawerId lastDeactivateDrawer = DrawerId::None;
 
-    // Edge trigger dwell
+    // Edge trigger dwell & bottom-edge Launcher auto-hide state
     DrawerId edgeHoverTarget = DrawerId::None;
     uint64_t edgeHoverStartMs = 0;
+    bool launcherEdgeOpened = false;
+    bool launcherClosing = false;
+    uint64_t launcherLeaveMs = 0;
 
     // Toast & Notification id counters
     int nextToastId = 1;
     int nextNotifId = 1;
 
-    // Track last applied Frame region fillet radius so we only call SetWindowRgn on change
+    // Track last applied Frame region fillet state so we only call SetWindowRgn on discrete changes
     int lastRegionThick = -1;
     int lastRegionBarW  = -1;
     int lastRegionRound = -1;
     DrawerId lastRegionDrawer = DrawerId::None;
-    int lastRegionFilletPx = -1;
+    bool lastRegionHasFillets = false;
 
     // Track last Passive region signature
     Rect lastPassiveOsd{};
@@ -425,6 +498,16 @@ struct ShellApp {
     bool lastPassiveVisible = false;
     Rect lastDockPanelLocal{};
     bool lastDockRegionExpanded = false;
+    bool lastDockRegionActive = false;
+    Rect lastDashPanelLocal{};
+    bool lastDashRegionActive = false;
+    int lastDashX = -1;
+    int lastDashY = -1;
+
+    // Frame pacing & high-res fallback waitable timer (only created if DwmFlush misbehaves)
+    float monitorRefreshHz = 60.0f;
+    HANDLE paceTimer = nullptr;
+    int fastFlushStreak = 0;
 
     // Async wallpaper theme result
     std::mutex themeMutex;
@@ -557,11 +640,96 @@ void stopShellBootBurst(ShellApp& app) {
     app.shellBootDeadlineMs = 0;
 }
 
-void updateAppBarPos(ShellApp& app) {
-    if (!app.appBarRegistered || !app.msgHwnd) return;
-    int leftReserve = static_cast<int>(std::round(
+int expectedPrimaryBarLeft(const ShellApp& app) {
+    return static_cast<int>(std::round(
         geom::effectiveBorderThickness(app.state.config, false) +
         std::max(36.0f, app.state.config.barWidth)));
+}
+
+void nudgeZoomedWindowsOutFromBar(ShellApp& app) {
+    if (!app.state.config.reserveWorkArea || !app.state.shellVisible || app.state.fullscreenHidden) {
+        return;
+    }
+    const GUID curDesk = app.workspaces.getCurrentDesktopId();
+    if (app.wm.doesDesktopHaveFullscreen(curDesk)) return;
+
+    HMONITOR primaryMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(primaryMon, &mi)) return;
+
+    const int minLeft = mi.rcMonitor.left + expectedPrimaryBarLeft(app);
+    const int t = static_cast<int>(std::round(geom::effectiveBorderThickness(app.state.config, false)));
+    RECT targetWork = mi.rcWork;
+    if (targetWork.left < minLeft) targetWork.left = minLeft;
+    if (targetWork.top < mi.rcMonitor.top + t) targetWork.top = mi.rcMonitor.top + t;
+    if (targetWork.right > mi.rcMonitor.right - t) targetWork.right = mi.rcMonitor.right - t;
+    if (targetWork.bottom > mi.rcMonitor.bottom - t) targetWork.bottom = mi.rcMonitor.bottom - t;
+
+    struct Ctx {
+        ShellApp* app;
+        HMONITOR primaryMon;
+        RECT work;
+        DWORD ownPid;
+    } ctx{ &app, primaryMon, targetWork, GetCurrentProcessId() };
+
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd) || !IsZoomed(hwnd)) return TRUE;
+        if (IsHungAppWindow(hwnd)) return TRUE;
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == c->ownPid) return TRUE;
+
+        if (c->app->workspaces.isWindowCloakedForDesktop(hwnd)) return TRUE;
+
+        // Only adjust normal overlapped maximized windows — never borderless/fullscreen windows
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if ((style & WS_CAPTION) != WS_CAPTION || (style & WS_THICKFRAME) == 0 || (style & WS_POPUP) != 0) {
+            return TRUE;
+        }
+
+        if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != c->primaryMon) return TRUE;
+
+        RECT winRc{};
+        if (!GetWindowRect(hwnd, &winRc)) return TRUE;
+        RECT extRc = winRc;
+        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &extRc, sizeof(extRc)))) {
+            extRc = winRc;
+        }
+
+        // Already clear of the left bar? Leave it untouched
+        if (extRc.left >= c->work.left - 2) return TRUE;
+
+        const int padL = extRc.left - winRc.left;
+        const int padT = extRc.top - winRc.top;
+        const int padR = winRc.right - extRc.right;
+        const int padB = winRc.bottom - extRc.bottom;
+
+        const int nx = c->work.left - padL;
+        const int ny = c->work.top - padT;
+        const int nw = (c->work.right - c->work.left) + padL + padR;
+        const int nh = (c->work.bottom - c->work.top) + padT + padB;
+        if (nw > 100 && nh > 100) {
+            SetWindowPos(hwnd, nullptr, nx, ny, nw, nh,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+}
+
+bool primaryWorkAreaLostBar(const ShellApp& app) {
+    HMONITOR primaryMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(primaryMon, &mi)) return false;
+    return mi.rcWork.left < (mi.rcMonitor.left + expectedPrimaryBarLeft(app) - 1);
+}
+
+void updateAppBarPos(ShellApp& app, bool force = false) {
+    if (!app.appBarRegistered || !app.msgHwnd) return;
+    int leftReserve = expectedPrimaryBarLeft(app);
     int mh = static_cast<int>(std::round(app.state.monitorH));
 
     APPBARDATA abd{};
@@ -571,13 +739,22 @@ void updateAppBarPos(ShellApp& app) {
     abd.rc = RECT{ 0, 0, leftReserve, mh };
     SHAppBarMessage(ABM_QUERYPOS, &abd);
     abd.rc.right = abd.rc.left + leftReserve;
-    SHAppBarMessage(ABM_SETPOS, &abd);
+
+    const bool rcChanged = (abd.rc.left != app.lastAppBarRc.left ||
+                            abd.rc.top != app.lastAppBarRc.top ||
+                            abd.rc.right != app.lastAppBarRc.right ||
+                            abd.rc.bottom != app.lastAppBarRc.bottom);
+    if (force || rcChanged || primaryWorkAreaLostBar(app)) {
+        SHAppBarMessage(ABM_SETPOS, &abd);
+        app.lastAppBarRc = abd.rc;
+    }
+    app.wm.onWorkAreaChanged();
 }
 
 void registerAppBar(ShellApp& app) {
     if (!app.state.config.reserveWorkArea || !app.msgHwnd) return;
     if (app.appBarRegistered) {
-        updateAppBarPos(app);
+        updateAppBarPos(app, primaryWorkAreaLostBar(app));
         return;
     }
     APPBARDATA abd{};
@@ -586,7 +763,8 @@ void registerAppBar(ShellApp& app) {
     abd.uCallbackMessage = WM_APP_APPBAR;
     if (SHAppBarMessage(ABM_NEW, &abd)) {
         app.appBarRegistered = true;
-        updateAppBarPos(app);
+        app.lastAppBarRc = {};
+        updateAppBarPos(app, true);
     }
 }
 
@@ -597,6 +775,7 @@ void unregisterAppBar(ShellApp& app) {
     abd.hWnd = app.msgHwnd;
     SHAppBarMessage(ABM_REMOVE, &abd);
     app.appBarRegistered = false;
+    app.lastAppBarRc = {};
 }
 
 void syncDesktopNames(ShellApp& app) {
@@ -626,6 +805,7 @@ void pinShellWindowsToAllDesktops(ShellApp& app) {
     if (app.drawerHwnd)  app.workspaces.pinWindowToAllDesktops(app.drawerHwnd);
     if (app.passiveHwnd) app.workspaces.pinWindowToAllDesktops(app.passiveHwnd);
     if (app.dockHwnd)    app.workspaces.pinWindowToAllDesktops(app.dockHwnd);
+    if (app.dashHwnd)    app.workspaces.pinWindowToAllDesktops(app.dashHwnd);
 }
 
 void updateMonitorMetrics(ShellApp& app) {
@@ -648,12 +828,49 @@ void updateMonitorMetrics(ShellApp& app) {
         if (fn) dpi = fn();
     }
     app.state.dpiScale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360) {
+        app.monitorRefreshHz = static_cast<float>(dm.dmDisplayFrequency);
+    } else {
+        app.monitorRefreshHz = 60.0f;
+    }
 }
 
 Rect barWindowRect(const ShellApp& app) {
     float t = geom::effectiveBorderThickness(app.state.config, app.state.fullscreenHidden);
     float w = std::max(36.0f, app.state.config.barWidth);
     return { t, t, w, std::max(1.0f, app.state.monitorH - t * 2.0f) };
+}
+
+void getActiveFilletInfo(const ShellApp& app, DrawerId& outId, Rect& outRect, float& outProgress) {
+    if (app.state.activeDrawer != DrawerId::None && app.state.activeDrawer != DrawerId::AltTab) {
+        outId = app.state.activeDrawer;
+        outRect = app.activeDrawerRect;
+        outProgress = (app.state.activeDrawer == DrawerId::Launcher)
+            ? app.launcher.revealProgress()
+            : app.filletAnim.value();
+        return;
+    }
+    if (app.dashboard.isVisibleOrAnimating()) {
+        outId = DrawerId::Dashboard;
+        outRect = DashboardModule::getNominalBounds(app.state);
+        outProgress = app.dashboard.revealProgress();
+        return;
+    }
+    outId = DrawerId::None;
+    outRect = {};
+    outProgress = 0.0f;
+}
+
+bool sameRoundedRect(const Rect& a, const Rect& b) noexcept {
+    if (a.empty() && b.empty()) return true;
+    if (a.empty() != b.empty()) return false;
+    return std::lround(a.x) == std::lround(b.x) &&
+           std::lround(a.y) == std::lround(b.y) &&
+           std::lround(a.w) == std::lround(b.w) &&
+           std::lround(a.h) == std::lround(b.h);
 }
 
 void updateFrameRegion(ShellApp& app, bool force = false) {
@@ -663,26 +880,29 @@ void updateFrameRegion(ShellApp& app, bool force = false) {
     int t  = static_cast<int>(std::round(geom::effectiveBorderThickness(app.state.config, app.state.fullscreenHidden)));
     int bw = static_cast<int>(std::round(std::max(36.0f, app.state.config.barWidth)));
     int r  = static_cast<int>(std::round(std::max(0.0f, app.state.config.borderRounding)));
-    float fp = (app.state.activeDrawer != DrawerId::None && app.state.activeDrawer != DrawerId::AltTab)
-        ? app.filletAnim.value() : 0.0f;
-    int fpPx = static_cast<int>(std::round(fp * static_cast<float>(r)));
+    DrawerId filletId = DrawerId::None;
+    Rect filletRect{};
+    float fp = 0.0f;
+    getActiveFilletInfo(app, filletId, filletRect, fp);
+    const bool hasFillets = (filletId != DrawerId::None && fp > 0.01f && !filletRect.empty());
 
+    // Only rebuild FrameWindow's HRGN on discrete open/close or geometry changes — never per pixel of animation
     if (!force && t == app.lastRegionThick && bw == app.lastRegionBarW && r == app.lastRegionRound &&
-        app.state.activeDrawer == app.lastRegionDrawer && fpPx == app.lastRegionFilletPx) {
+        filletId == app.lastRegionDrawer && hasFillets == app.lastRegionHasFillets) {
         return;
     }
 
     app.lastRegionThick = t;
     app.lastRegionBarW = bw;
     app.lastRegionRound = r;
-    app.lastRegionDrawer = app.state.activeDrawer;
-    app.lastRegionFilletPx = fpPx;
+    app.lastRegionDrawer = filletId;
+    app.lastRegionHasFillets = hasFillets;
 
     std::vector<Rect> extra;
-    if (fp > 0.01f && !app.activeDrawerRect.empty()) {
+    if (hasFillets) {
         auto fillets = geom::getDrawerFillets(
-            app.state.activeDrawer, app.activeDrawerRect, app.state.config,
-            app.state.monitorW, app.state.monitorH, fp);
+            filletId, filletRect, app.state.config,
+            app.state.monitorW, app.state.monitorH, 1.0f);
         extra.reserve(fillets.size());
         for (const auto& f : fillets) {
             extra.push_back({ f.x, f.y, f.r, f.r });
@@ -700,6 +920,9 @@ void markAllDirty(ShellApp& app) {
     }
     if (app.dock.isVisibleOrAnimating()) {
         app.dirtyDock = true;
+    }
+    if (app.dashboard.isVisibleOrAnimating()) {
+        app.dirtyDash = true;
     }
 }
 
@@ -846,7 +1069,7 @@ void registerAllHotkeys(ShellApp& app) {
     int ids[] = { kHotkeyLauncher, kHotkeyDashboard, kHotkeyControlCenter,
                   kHotkeySession, kHotkeyToggleShell, kHotkeyExitShell,
                   kHotkeyFocusBar, kHotkeyFocusTray, kHotkeyControlCenterA,
-                  kHotkeyLauncherS, kHotkeyAltTabSticky };
+                  kHotkeyLauncherS, kHotkeyAltTabSticky, kHotkeyToggleTiling };
     for (int id : ids) UnregisterHotKey(app.msgHwnd, id);
     for (int i = 0; i < 9; ++i) UnregisterHotKey(app.msgHwnd, kHotkeyDesktopBase + i);
 
@@ -860,6 +1083,21 @@ void registerAllHotkeys(ShellApp& app) {
     // Always keep emergency/panic shell hotkeys registered
     bind(kHotkeyToggleShell,   app.state.config.hotkeys.toggleShell);
     bind(kHotkeyExitShell,     app.state.config.hotkeys.exitShell);
+
+    // Tiling toggle hotkey: intercepted in LowLevelKeyboardProc when MOD_WIN is present
+    // (works even when hidden for fullscreen); RegisterHotKey fallback otherwise.
+    UINT ttMods = 0, ttVk = 0;
+    if (parseHotkey(app.state.config.hotkeys.toggleTiling, ttMods, ttVk)) {
+        const UINT cleanMods = ttMods & (MOD_WIN | MOD_SHIFT | MOD_CONTROL | MOD_ALT);
+        g_hookToggleTilingMods.store(cleanMods, std::memory_order_relaxed);
+        g_hookToggleTilingVk.store(ttVk, std::memory_order_relaxed);
+        if ((cleanMods & MOD_WIN) == 0) {
+            RegisterHotKey(app.msgHwnd, kHotkeyToggleTiling, ttMods, ttVk);
+        }
+    } else {
+        g_hookToggleTilingMods.store(MOD_WIN | MOD_SHIFT, std::memory_order_relaxed);
+        g_hookToggleTilingVk.store('T', std::memory_order_relaxed);
+    }
 
     // Optional Alt+* hotkeys (OFF by default so apps like Antigravity keep all Alt+* bindings!)
     if (app.state.config.altHotkeys) {
@@ -940,6 +1178,7 @@ void updateWindowVisibility(ShellApp& app) {
         hideWin(app.drawerHwnd);
         hideWin(app.passiveHwnd);
         hideWin(app.dockHwnd);
+        hideWin(app.dashHwnd);
         return;
     }
 
@@ -974,12 +1213,14 @@ void raiseTopmost(ShellApp& app) {
     raise(app.frameHwnd);
     raise(app.barHwnd);
     raise(app.dockHwnd);
+    raise(app.dashHwnd);
     if (app.state.activeDrawer != DrawerId::None) raise(app.drawerHwnd);
     raise(app.passiveHwnd);
 }
 
 void closeActiveDrawer(ShellApp& app);
 void setDockReveal(ShellApp& app, bool show);
+void setDashReveal(ShellApp& app, bool show);
 
 void updateFullscreenState(ShellApp& app) {
     if (!app.state.config.autoHideFullscreen) {
@@ -998,6 +1239,8 @@ void updateFullscreenState(ShellApp& app) {
 
     const bool fs = SysInfoService::isForegroundFullscreen(
         app.barHwnd, app.state.config.fullscreenDetectionTolerancePx);
+    const GUID curDesktopId = app.workspaces.getCurrentDesktopId();
+    const bool deskHasFs = app.wm.doesDesktopHaveFullscreen(curDesktopId);
     if (fs != app.state.fullscreenHidden) {
         app.state.fullscreenHidden = fs;
         syncHookFlags(app);
@@ -1005,14 +1248,24 @@ void updateFullscreenState(ShellApp& app) {
             closeActiveDrawer(app);
             unregisterAppBar(app);
             if (app.dock.isVisibleOrAnimating()) setDockReveal(app, false);
-        } else if (app.state.config.reserveWorkArea && app.state.shellVisible) {
+            if (app.dashboard.isVisibleOrAnimating()) setDashReveal(app, false);
+        } else if (app.state.config.reserveWorkArea && app.state.shellVisible && !deskHasFs) {
             registerAppBar(app);
+            nudgeZoomedWindowsOutFromBar(app);
         }
         updateWindowVisibility(app);
         if (!fs) {
             raiseTopmost(app);
         }
         markAllDirty(app);
+    } else if (!fs && !deskHasFs && app.state.config.reserveWorkArea && app.state.shellVisible) {
+        if (!app.appBarRegistered) {
+            registerAppBar(app);
+            nudgeZoomedWindowsOutFromBar(app);
+        } else if (primaryWorkAreaLostBar(app)) {
+            updateAppBarPos(app, true);
+            nudgeZoomedWindowsOutFromBar(app);
+        }
     }
     enforceTaskbarIfActive(app);
 }
@@ -1028,7 +1281,13 @@ void closeActiveDrawer(ShellApp& app) {
     if (auto* mod = getDrawerModule(app, prev)) {
         mod->onClose();
     }
+    if (prev == DrawerId::Launcher) {
+        app.launcher.resetReveal();
+    }
     app.state.activeDrawer = DrawerId::None;
+    app.launcherEdgeOpened = false;
+    app.launcherClosing = false;
+    app.launcherLeaveMs = 0;
     g_hookAltTabActive.store(false, std::memory_order_relaxed);
     g_hookAltTabSticky.store(false, std::memory_order_relaxed);
     app.activeDrawerRect = {};
@@ -1047,6 +1306,26 @@ void closeActiveDrawer(ShellApp& app) {
 void openDrawer(ShellApp& app, DrawerId id) {
     if (id == DrawerId::None) {
         closeActiveDrawer(app);
+        return;
+    }
+    if (id == DrawerId::Dashboard) {
+        if (app.barKbFocusActive) {
+            releaseBarKeyboardFocus(app);
+        }
+        if (app.state.fullscreenHidden) {
+            return;
+        }
+        if (!app.state.shellVisible) {
+            app.state.shellVisible = true;
+            updateWindowVisibility(app);
+            raiseTopmost(app);
+        }
+        if (app.state.activeDrawer != DrawerId::None) {
+            closeActiveDrawer(app);
+        }
+        app.dashForceHideOnDesktop = false;
+        app.dashForceReveal = true;
+        setDashReveal(app, true);
         return;
     }
     if (app.barKbFocusActive) {
@@ -1073,14 +1352,27 @@ void openDrawer(ShellApp& app, DrawerId id) {
     } else if (id == DrawerId::Tray) {
         app.state.trayIcons = app.tray.enumerate();
     }
-    // Hide auto-hide Dock cleanly whenever any drawer opens
+    // Hide auto-hide Dock and Dashboard cleanly whenever any modal drawer opens
     if (app.dock.isVisibleOrAnimating()) {
         app.dockForceReveal = false;
         app.dock.setRevealTarget(false, app.state);
         app.dirtyDock = true;
     }
+    if (app.dashboard.isVisibleOrAnimating()) {
+        app.dashForceReveal = false;
+        app.state.dashboardVisible = false;
+        app.dashboard.setRevealTarget(false, app.state);
+        app.dirtyDash = true;
+        app.dirtyFrame = true;
+        app.dirtyBar = true;
+    }
 
     app.state.activeDrawer = id;
+    if (id == DrawerId::Launcher) {
+        app.launcherEdgeOpened = false;
+        app.launcherClosing = false;
+        app.launcherLeaveMs = 0;
+    }
     g_hookAltTabActive.store(id == DrawerId::AltTab, std::memory_order_relaxed);
 
     IUiModule* mod = getDrawerModule(app, id);
@@ -1120,6 +1412,18 @@ void openDrawer(ShellApp& app, DrawerId id) {
 }
 
 void toggleDrawer(ShellApp& app, DrawerId id) {
+    if (id == DrawerId::Dashboard) {
+        if (app.state.dashboardVisible) {
+            app.dashForceReveal = false;
+            if (app.state.isOnDesktop) {
+                app.dashForceHideOnDesktop = true;
+            }
+            setDashReveal(app, false);
+        } else {
+            openDrawer(app, DrawerId::Dashboard);
+        }
+        return;
+    }
     if (app.state.activeDrawer == id) {
         closeActiveDrawer(app);
         return;
@@ -1198,17 +1502,17 @@ void resizeStaticSurfaces(ShellApp& app) {
 // Rendering
 // ============================================================================
 
-void renderFrame(ShellApp& app) {
-    if (!app.dirtyFrame || !app.frameSurface.isValid()) return;
+bool renderFrame(ShellApp& app) {
+    if (!app.dirtyFrame || !app.frameSurface.isValid()) return false;
     if (!app.state.shellVisible || app.state.fullscreenHidden || !app.state.config.borderEnabled) {
         app.dirtyFrame = false;
-        return;
+        return false;
     }
 
     updateFrameRegion(app, false);
 
     RenderCtx* ctx = app.frameSurface.beginDraw(Color::transparent());
-    if (!ctx) return;
+    if (!ctx) return false;
 
     float w = app.state.monitorW;
     float h = app.state.monitorH;
@@ -1231,38 +1535,43 @@ void renderFrame(ShellApp& app) {
         }
     }
 
-    float fp = (app.state.activeDrawer != DrawerId::None && app.state.activeDrawer != DrawerId::AltTab)
-        ? app.filletAnim.value() : 0.0f;
-    if (fp > 0.01f && !app.activeDrawerRect.empty()) {
+    DrawerId filletId = DrawerId::None;
+    Rect filletRect{};
+    float fp = 0.0f;
+    getActiveFilletInfo(app, filletId, filletRect, fp);
+    if (fp > 0.01f && !filletRect.empty()) {
         auto fillets = geom::getDrawerFillets(
-            app.state.activeDrawer, app.activeDrawerRect, app.state.config, w, h, fp);
+            filletId, filletRect, app.state.config, w, h, fp);
         for (const auto& f : fillets) {
             ctx->fillConcaveFillet(f.x, f.y, f.r, f.solidCorner, col);
         }
     }
 
-    if (!app.frameSurface.endDraw(false)) {
+    const bool presented = app.frameSurface.endDraw(false, false);
+    if (!presented) {
         app.frameSurface.init(app.gfx, app.frameHwnd,
                               static_cast<int>(std::round(w)),
                               static_cast<int>(std::round(h)),
                               app.state.dpiScale);
     }
     app.dirtyFrame = false;
+    return presented;
 }
 
-void renderBar(ShellApp& app) {
-    if (!app.dirtyBar || !app.barSurface.isValid()) return;
+bool renderBar(ShellApp& app) {
+    if (!app.dirtyBar || !app.barSurface.isValid()) return false;
     if (!app.state.shellVisible || app.state.fullscreenHidden) {
         app.dirtyBar = false;
-        return;
+        return false;
     }
 
     RenderCtx* ctx = app.barSurface.beginDraw(Color::transparent());
-    if (!ctx) return;
+    if (!ctx) return false;
 
     app.bar.render(*ctx, app.state);
 
-    if (!app.barSurface.endDraw(false)) {
+    const bool presented = app.barSurface.endDraw(false, false);
+    if (!presented) {
         Rect br = barWindowRect(app);
         app.barSurface.init(app.gfx, app.barHwnd,
                             static_cast<int>(std::round(br.w)),
@@ -1270,25 +1579,26 @@ void renderBar(ShellApp& app) {
                             app.state.dpiScale);
     }
     app.dirtyBar = false;
+    return presented;
 }
 
-void renderDrawer(ShellApp& app) {
+bool renderDrawer(ShellApp& app) {
     if (!app.dirtyDrawer || app.state.activeDrawer == DrawerId::None || !app.drawerSurface.isValid()) {
         app.dirtyDrawer = false;
-        return;
+        return false;
     }
     if (!app.state.shellVisible || app.state.fullscreenHidden) {
         if (app.drawerHwnd && IsWindowVisible(app.drawerHwnd)) {
             ShowWindow(app.drawerHwnd, SW_HIDE);
         }
         app.dirtyDrawer = false;
-        return;
+        return false;
     }
 
     IUiModule* mod = getDrawerModule(app, app.state.activeDrawer);
     if (!mod) {
         app.dirtyDrawer = false;
-        return;
+        return false;
     }
 
     // Re-size drawer window dynamically if AltTab or Tray card/icon count changes!
@@ -1311,11 +1621,12 @@ void renderDrawer(ShellApp& app) {
     }
 
     RenderCtx* ctx = app.drawerSurface.beginDraw(Color::transparent());
-    if (!ctx) return;
+    if (!ctx) return false;
 
     mod->render(*ctx, app.state);
 
-    if (!app.drawerSurface.endDraw(false)) {
+    const bool presented = app.drawerSurface.endDraw(false, false);
+    if (!presented) {
         Rect r = app.activeDrawerRect;
         app.drawerSurface.init(app.gfx, app.drawerHwnd,
                                std::max(1, static_cast<int>(std::round(r.w))),
@@ -1323,17 +1634,18 @@ void renderDrawer(ShellApp& app) {
                                app.state.dpiScale);
     }
     app.dirtyDrawer = false;
+    return presented;
 }
 
-void renderPassive(ShellApp& app) {
-    if (!app.dirtyPassive || !app.passiveSurface.isValid()) return;
+bool renderPassive(ShellApp& app) {
+    if (!app.dirtyPassive || !app.passiveSurface.isValid()) return false;
 
     bool showShell = app.state.shellVisible && !app.state.fullscreenHidden;
     bool hasOsd = app.osd.isVisible() || app.state.osd.active;
     bool hasToasts = app.toasts.hasVisibleToasts() || !app.state.toasts.empty();
 
     if (!showShell || (!hasOsd && !hasToasts)) {
-        if (app.passiveHwnd) {
+        if (app.lastPassiveVisible && app.passiveHwnd) {
             ShowWindow(app.passiveHwnd, SW_HIDE);
             applyRectsRegion(app.passiveHwnd, {});
         }
@@ -1341,26 +1653,28 @@ void renderPassive(ShellApp& app) {
         app.lastPassiveOsd = {};
         app.lastPassiveToast = {};
         app.dirtyPassive = false;
-        return;
+        return false;
     }
 
     Rect ob = hasOsd ? app.osd.getBounds(app.state) : Rect{};
     Rect tb = hasToasts ? app.toasts.getBounds(app.state) : Rect{};
 
-    std::vector<Rect> regionRects;
-    if (!ob.empty()) regionRects.push_back(ob);
-    if (!tb.empty()) regionRects.push_back(tb);
-    applyRectsRegion(app.passiveHwnd, regionRects);
-    app.lastPassiveVisible = true;
-    app.lastPassiveOsd = ob;
-    app.lastPassiveToast = tb;
+    if (!app.lastPassiveVisible || !sameRoundedRect(ob, app.lastPassiveOsd) || !sameRoundedRect(tb, app.lastPassiveToast)) {
+        std::vector<Rect> regionRects;
+        if (!ob.empty()) regionRects.push_back(ob);
+        if (!tb.empty()) regionRects.push_back(tb);
+        applyRectsRegion(app.passiveHwnd, regionRects);
+        app.lastPassiveVisible = true;
+        app.lastPassiveOsd = ob;
+        app.lastPassiveToast = tb;
+    }
 
     if (app.passiveHwnd && !IsWindowVisible(app.passiveHwnd)) {
         ShowWindow(app.passiveHwnd, SW_SHOWNA);
     }
 
     RenderCtx* ctx = app.passiveSurface.beginDraw(Color::transparent());
-    if (!ctx) return;
+    if (!ctx) return false;
 
     if (!ob.empty()) {
         ctx->pushTranslate(ob.x, ob.y);
@@ -1374,41 +1688,45 @@ void renderPassive(ShellApp& app) {
         ctx->popTransform();
     }
 
-    if (!app.passiveSurface.endDraw(false)) {
+    const bool presented = app.passiveSurface.endDraw(false, false);
+    if (!presented) {
         app.passiveSurface.init(app.gfx, app.passiveHwnd,
                                 static_cast<int>(std::round(app.state.monitorW)),
                                 static_cast<int>(std::round(app.state.monitorH)),
                                 app.state.dpiScale);
     }
     app.dirtyPassive = false;
+    return presented;
 }
 
 void updateDockRegion(ShellApp& app, const Rect& dockBounds, bool force = false) {
     if (!app.dockHwnd || dockBounds.empty()) return;
-    bool expanded = app.dock.isHoveringPanel();
-    Rect panel = app.dock.getDockPanelRect(app.state);
-    Rect local = panel.empty()
+    const bool active = app.dock.isVisibleOrAnimating();
+    const bool expanded = active && app.dock.isHoveringPanel();
+    Rect targetPanel = active ? app.dock.getTargetPanelRect(app.state) : Rect{};
+    Rect local = targetPanel.empty()
         ? Rect{}
-        : Rect{ panel.x - dockBounds.x, panel.y - dockBounds.y, panel.w, panel.h };
+        : Rect{ targetPanel.x - dockBounds.x, targetPanel.y - dockBounds.y, targetPanel.w, targetPanel.h };
 
-    if (!force && expanded == app.lastDockRegionExpanded &&
-        std::fabs(local.x - app.lastDockPanelLocal.x) < 0.5f &&
-        std::fabs(local.y - app.lastDockPanelLocal.y) < 0.5f &&
-        std::fabs(local.w - app.lastDockPanelLocal.w) < 0.5f &&
-        std::fabs(local.h - app.lastDockPanelLocal.h) < 0.5f) {
+    // Update HRGN strictly on discrete state changes (hidden/visible, expanded/collapsed, target box resize) — never per 1px of slide
+    if (!force && active == app.lastDockRegionActive && expanded == app.lastDockRegionExpanded &&
+        sameRoundedRect(local, app.lastDockPanelLocal)) {
         return;
     }
 
-    if (expanded) {
-        // Allow full DockWindow rect while hovering so left tooltip pill renders crisply
+    if (!active) {
+        applyRectsRegion(app.dockHwnd, {});
+    } else if (expanded) {
+        // Allow full DockWindow rect while hovering so left tooltip/flyout renders crisply
         applyRectsRegion(app.dockHwnd, { { 0.0f, 0.0f, dockBounds.w, dockBounds.h } });
     } else if (!local.empty()) {
-        // Restrict hit-test & region strictly to the visible right-edge dock pill
-        // so the 216px tooltip gutter NEVER blocks clicks!
+        // Restrict hit-test & region to the full target right-edge dock pill
+        // so the tooltip gutter NEVER blocks clicks and HRGN never thrashes during slide
         applyRectsRegion(app.dockHwnd, { local });
     } else {
         applyRectsRegion(app.dockHwnd, {});
     }
+    app.lastDockRegionActive = active;
     app.lastDockRegionExpanded = expanded;
     app.lastDockPanelLocal = local;
 }
@@ -1440,20 +1758,26 @@ void setDockReveal(ShellApp& app, bool show) {
     app.animating = true;
 }
 
-void renderDock(ShellApp& app) {
-    if (!app.dirtyDock || !app.dockSurface.isValid() || !app.dockHwnd) return;
+bool renderDock(ShellApp& app) {
+    if (!app.dirtyDock || !app.dockSurface.isValid() || !app.dockHwnd) return false;
 
     if (!app.state.config.dockEnabled || !app.state.shellVisible || app.state.fullscreenHidden ||
         !app.dock.isVisibleOrAnimating()) {
         if (IsWindowVisible(app.dockHwnd)) ShowWindow(app.dockHwnd, SW_HIDE);
+        if (app.lastDockRegionActive) {
+            applyRectsRegion(app.dockHwnd, {});
+            app.lastDockRegionActive = false;
+            app.lastDockRegionExpanded = false;
+            app.lastDockPanelLocal = {};
+        }
         app.dirtyDock = false;
-        return;
+        return false;
     }
 
     Rect b = app.dock.getBounds(app.state);
     if (b.empty()) {
         app.dirtyDock = false;
-        return;
+        return false;
     }
     int w = std::max(1, static_cast<int>(std::round(b.w)));
     int h = std::max(1, static_cast<int>(std::round(b.h)));
@@ -1467,7 +1791,6 @@ void renderDock(ShellApp& app) {
         resized = true;
     }
 
-    // Always keep HRGN synchronized while sliding/hovering/resizing
     updateDockRegion(app, b, resized);
 
     if (!IsWindowVisible(app.dockHwnd)) {
@@ -1475,22 +1798,198 @@ void renderDock(ShellApp& app) {
     }
 
     RenderCtx* ctx = app.dockSurface.beginDraw(Color::transparent());
-    if (!ctx) return;
+    if (!ctx) return false;
 
     app.dock.render(*ctx, app.state);
 
-    if (!app.dockSurface.endDraw(false)) {
+    const bool presented = app.dockSurface.endDraw(false, false);
+    if (!presented) {
         app.dockSurface.init(app.gfx, app.dockHwnd, w, h, app.state.dpiScale);
     }
     app.dirtyDock = false;
+    return presented;
+}
+
+void updateDashRegion(ShellApp& app, const Rect& dashBounds, bool force = false) {
+    if (!app.dashHwnd || dashBounds.empty()) return;
+    const bool active = app.dashboard.isVisibleOrAnimating();
+    const Rect nom = active ? DashboardModule::getNominalBounds(app.state) : Rect{};
+    Rect local = (active && !nom.empty()) ? Rect{ 0.0f, 0.0f, nom.w, nom.h } : Rect{};
+
+    // Update HRGN strictly on discrete state changes (hidden/visible or resize) — never per 1px of slide
+    // Use nominal panel height (excludes transparent 14px kOvershootPad strip) so clicks below pass through
+    if (!force && active == app.lastDashRegionActive && sameRoundedRect(local, app.lastDashPanelLocal)) {
+        return;
+    }
+
+    if (active && !local.empty()) {
+        applyRectsRegion(app.dashHwnd, { local });
+    } else {
+        applyRectsRegion(app.dashHwnd, {});
+    }
+    app.lastDashRegionActive = active;
+    app.lastDashPanelLocal = local;
+}
+
+void setDashReveal(ShellApp& app, bool show) {
+    if (!app.dashHwnd) return;
+    const bool target = show && app.state.shellVisible && !app.state.fullscreenHidden &&
+                        app.state.activeDrawer == DrawerId::None;
+    const bool visChanged = (app.state.dashboardVisible != target);
+    app.state.dashboardVisible = target;
+    if (visChanged) {
+        app.dirtyBar = true;
+    }
+    app.dashboard.setRevealTarget(target, app.state);
+    if (target) {
+        app.dashboard.layout(app.state);
+        Rect b = app.dashboard.getBounds(app.state);
+        if (!b.empty()) {
+            int x = static_cast<int>(std::round(b.x));
+            int y = static_cast<int>(std::round(b.y));
+            int w = std::max(1, static_cast<int>(std::round(b.w)));
+            int h = std::max(1, static_cast<int>(std::round(b.h)));
+            SetWindowPos(app.dashHwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            app.lastDashX = x;
+            app.lastDashY = y;
+            app.dashSurface.resize(w, h, app.state.dpiScale);
+            updateDashRegion(app, b, true);
+        }
+    }
+    app.dirtyDash = true;
+    app.dirtyFrame = true;
+    app.animating = true;
+}
+
+bool renderDash(ShellApp& app) {
+    if (!app.dirtyDash || !app.dashSurface.isValid() || !app.dashHwnd) return false;
+
+    if (!app.state.shellVisible || app.state.fullscreenHidden ||
+        !app.dashboard.isVisibleOrAnimating()) {
+        if (IsWindowVisible(app.dashHwnd)) ShowWindow(app.dashHwnd, SW_HIDE);
+        if (app.lastDashRegionActive) {
+            applyRectsRegion(app.dashHwnd, {});
+            app.lastDashRegionActive = false;
+            app.lastDashPanelLocal = {};
+        }
+        app.lastDashX = -1;
+        app.lastDashY = -1;
+        app.dirtyDash = false;
+        return false;
+    }
+
+    Rect b = app.dashboard.getBounds(app.state);
+    if (b.empty()) {
+        app.dirtyDash = false;
+        return false;
+    }
+    int x = static_cast<int>(std::round(b.x));
+    int y = static_cast<int>(std::round(b.y));
+    int w = std::max(1, static_cast<int>(std::round(b.w)));
+    int h = std::max(1, static_cast<int>(std::round(b.h)));
+    const bool sizeChanged = (w != app.dashSurface.width() || h != app.dashSurface.height());
+    const bool posChanged = (x != app.lastDashX || y != app.lastDashY);
+    if (sizeChanged || posChanged) {
+        SetWindowPos(app.dashHwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        app.lastDashX = x;
+        app.lastDashY = y;
+        if (sizeChanged) {
+            app.dashSurface.resize(w, h, app.state.dpiScale);
+        }
+    }
+
+    updateDashRegion(app, b, sizeChanged || posChanged);
+
+    if (!IsWindowVisible(app.dashHwnd)) {
+        ShowWindow(app.dashHwnd, SW_SHOWNA);
+    }
+
+    RenderCtx* ctx = app.dashSurface.beginDraw(Color::transparent());
+    if (!ctx) return false;
+
+    app.dashboard.render(*ctx, app.state);
+
+    const bool presented = app.dashSurface.endDraw(false, false);
+    if (!presented) {
+        app.dashSurface.init(app.gfx, app.dashHwnd, w, h, app.state.dpiScale);
+    }
+    app.dirtyDash = false;
+    return presented;
 }
 
 void renderDirty(ShellApp& app) {
-    renderFrame(app);
-    renderBar(app);
-    renderDrawer(app);
-    renderPassive(app);
-    renderDock(app);
+    bool anyPresented = false;
+    anyPresented |= renderFrame(app);
+    anyPresented |= renderBar(app);
+    anyPresented |= renderDrawer(app);
+    anyPresented |= renderPassive(app);
+    anyPresented |= renderDock(app);
+    anyPresented |= renderDash(app);
+    if (anyPresented) {
+        app.gfx.commit();
+    }
+}
+
+// ============================================================================
+// Tiling WM & Safe Desktop Switch Helpers
+// ============================================================================
+
+WmConfig buildWmConfig(const ShellConfig& cfg) {
+    WmConfig wc;
+    wc.enabled = cfg.tilingEnabled;
+    wc.innerGapPx = std::clamp(cfg.tilingGapPx, 0, 48);
+    wc.outerGapPx = std::clamp(cfg.tilingOuterGapPx, 0, 64);
+    wc.masterRatio = std::clamp(cfg.tilingMasterRatio, 0.25f, 0.80f);
+    std::wstring low = lowerCopy(cfg.tilingLayout);
+    wc.layout = (low == L"dwindle") ? WmLayout::Dwindle : WmLayout::MasterStack;
+    wc.respectMaximized = cfg.tilingRespectMaximized;
+    wc.restoreOnDisable = cfg.tilingRestoreOnDisable;
+    wc.fullscreenTolPx = std::clamp(cfg.fullscreenDetectionTolerancePx, 0, 16);
+    return wc;
+}
+
+void syncWmStatus(ShellApp& app) {
+    WmStatus st = app.wm.getStatus();
+    bool changed = (app.state.tilingEnabled != st.enabled) ||
+                   (app.state.tiledWindowCount != st.managedCount);
+    app.state.tilingEnabled = st.enabled;
+    app.state.tiledWindowCount = st.managedCount;
+    if (changed) {
+        app.dirtyBar = true;
+        app.animating = true;
+    }
+}
+
+bool switchDesktopSafe(ShellApp& app, int idx) {
+    const int realCount = app.workspaces.getRealCount();
+    if (idx < 0 || idx >= realCount) {
+        pushToastInternal(app, L"Virtual Desktop",
+                          L"Desktop " + std::to_wstring(idx + 1) + L" does not exist",
+                          ToastKind::Warning, 1800);
+        return false;
+    }
+    if (idx == app.workspaces.getCurrent()) {
+        return true;
+    }
+    const GUID prevId = app.workspaces.getCurrentDesktopId();
+    app.wm.onDesktopWillSwitch(prevId);
+    if (!app.workspaces.switchTo(idx)) {
+        return false;
+    }
+    const GUID newId = app.workspaces.getCurrentDesktopId();
+    if (!IsEqualGUID(newId, prevId)) {
+        app.lastDesktopId = newId;
+        app.wm.onDesktopChanged(newId, idx);
+    }
+    app.state.ws = app.workspaces.getInfo();
+    syncDesktopNames(app);
+    pinShellWindowsToAllDesktops(app);
+    enforceTaskbarIfActive(app);
+    updateFullscreenState(app);
+    raiseTopmost(app);
+    app.dirtyBar = true;
+    app.animating = true;
+    return true;
 }
 
 // ============================================================================
@@ -1511,7 +2010,13 @@ void dispatchAction(ShellApp& app, const Action& a) {
             break;
 
         case ActionKind::CloseDrawer:
-            closeActiveDrawer(app);
+            if (app.state.activeDrawer != DrawerId::None) {
+                closeActiveDrawer(app);
+            } else if (app.state.dashboardVisible) {
+                app.dashForceReveal = false;
+                if (app.state.isOnDesktop) app.dashForceHideOnDesktop = true;
+                setDashReveal(app, false);
+            }
             break;
 
         case ActionKind::SetVisible:
@@ -1560,33 +2065,36 @@ void dispatchAction(ShellApp& app, const Action& a) {
             }
             registerAllHotkeys(app);
             syncHookFlags(app);
+            app.wm.updateConfig(buildWmConfig(app.state.config));
+            syncWmStatus(app);
             resizeStaticSurfaces(app);
             triggerAsyncWallpaperExtract(app, true);
             break;
 
         case ActionKind::SwitchWorkspace:
-            if (app.workspaces.switchTo(a.intVal)) {
-                app.state.ws = app.workspaces.getInfo();
-                syncDesktopNames(app);
-                pinShellWindowsToAllDesktops(app);
-                app.power.enforceTaskbarHidden();
-                raiseTopmost(app);
-                app.dirtyBar = true;
-                app.animating = true;
-            }
+            switchDesktopSafe(app, a.intVal);
             break;
 
-        case ActionKind::CycleWorkspace:
+        case ActionKind::CycleWorkspace: {
+            const GUID prevId = app.workspaces.getCurrentDesktopId();
+            app.wm.onDesktopWillSwitch(prevId);
             if (app.workspaces.cycle(a.intVal)) {
+                const GUID newId = app.workspaces.getCurrentDesktopId();
+                if (!IsEqualGUID(newId, prevId)) {
+                    app.lastDesktopId = newId;
+                    app.wm.onDesktopChanged(newId, app.workspaces.getCurrent());
+                }
                 app.state.ws = app.workspaces.getInfo();
                 syncDesktopNames(app);
                 pinShellWindowsToAllDesktops(app);
-                app.power.enforceTaskbarHidden();
+                enforceTaskbarIfActive(app);
+                updateFullscreenState(app);
                 raiseTopmost(app);
                 app.dirtyBar = true;
                 app.animating = true;
             }
             break;
+        }
 
         case ActionKind::SwitchToWindow: {
             HWND target = a.hwndVal;
@@ -1635,6 +2143,70 @@ void dispatchAction(ShellApp& app, const Action& a) {
             app.animating = true;
             break;
 
+        case ActionKind::ToggleTiling: {
+            const bool enabled = app.wm.toggleEnabled();
+            app.state.config.tilingEnabled = enabled;
+            saveConfig(app.state.config);
+            syncWmStatus(app);
+            showOsdInternal(app, OsdKind::Tiling, enabled ? 1.0f : 0.0f, !enabled);
+            app.dirtyBar = true;
+            app.animating = true;
+            break;
+        }
+
+        case ActionKind::SetTiling: {
+            app.wm.setEnabled(a.boolVal);
+            app.state.config.tilingEnabled = a.boolVal;
+            saveConfig(app.state.config);
+            syncWmStatus(app);
+            showOsdInternal(app, OsdKind::Tiling, a.boolVal ? 1.0f : 0.0f, !a.boolVal);
+            app.dirtyBar = true;
+            app.animating = true;
+            break;
+        }
+
+        case ActionKind::RetileNow:
+            app.wm.retileNow();
+            syncWmStatus(app);
+            app.dirtyBar = true;
+            break;
+
+        case ActionKind::CycleTilingLayout: {
+            WmLayout next = app.wm.cycleLayout();
+            app.state.config.tilingLayout = (next == WmLayout::Dwindle) ? L"dwindle" : L"master";
+            saveConfig(app.state.config);
+            syncWmStatus(app);
+            pushToastInternal(app, L"Tiling Layout",
+                              next == WmLayout::Dwindle ? L"Dwindle" : L"Master-Stack",
+                              ToastKind::Info, 2000);
+            break;
+        }
+
+        case ActionKind::MoveActiveWindowToDesktop: {
+            const int realCount = app.workspaces.getRealCount();
+            if (a.intVal < 0 || a.intVal >= realCount) {
+                pushToastInternal(app, L"Virtual Desktop",
+                                  L"Desktop " + std::to_wstring(a.intVal + 1) + L" does not exist",
+                                  ToastKind::Warning, 1800);
+                break;
+            }
+            if (app.workspaces.moveActiveWindowToDesktop(a.intVal)) {
+                app.wm.onWorkAreaChanged();
+                app.state.ws = app.workspaces.getInfo();
+                syncDesktopNames(app);
+                syncWmStatus(app);
+                app.dirtyBar = true;
+                pushToastInternal(app, L"Moved Window",
+                                  L"Sent active window to Desktop " + std::to_wstring(a.intVal + 1),
+                                  ToastKind::Success, 1800);
+            } else {
+                pushToastInternal(app, L"Move Window",
+                                  L"Could not move active window.",
+                                  ToastKind::Warning, 1800);
+            }
+            break;
+        }
+
         case ActionKind::SetVolume:
             app.audio.setVolume(a.floatVal);
             app.state.audio = app.audio.getInfo();
@@ -1680,25 +2252,25 @@ void dispatchAction(ShellApp& app, const Action& a) {
         case ActionKind::MediaPrev:
             app.media.prev();
             app.state.media = app.media.getInfo();
-            if (app.state.activeDrawer == DrawerId::Dashboard) app.dirtyDrawer = true;
+            if (app.dashboard.isVisibleOrAnimating()) app.dirtyDash = true;
             break;
 
         case ActionKind::MediaPlayPause:
             app.media.playPause();
             app.state.media = app.media.getInfo();
-            if (app.state.activeDrawer == DrawerId::Dashboard) app.dirtyDrawer = true;
+            if (app.dashboard.isVisibleOrAnimating()) app.dirtyDash = true;
             break;
 
         case ActionKind::MediaNext:
             app.media.next();
             app.state.media = app.media.getInfo();
-            if (app.state.activeDrawer == DrawerId::Dashboard) app.dirtyDrawer = true;
+            if (app.dashboard.isVisibleOrAnimating()) app.dirtyDash = true;
             break;
 
         case ActionKind::MediaSeek:
             app.media.seek(static_cast<double>(a.floatVal));
             app.state.media = app.media.getInfo();
-            if (app.state.activeDrawer == DrawerId::Dashboard) app.dirtyDrawer = true;
+            if (app.dashboard.isVisibleOrAnimating()) app.dirtyDash = true;
             break;
 
         case ActionKind::LaunchApp:
@@ -1758,6 +2330,18 @@ void dispatchAction(ShellApp& app, const Action& a) {
                 dispatchAction(app, Action::simple(ActionKind::ToggleTaskbar));
             } else if (cmd == L"border") {
                 dispatchAction(app, Action::simple(ActionKind::ToggleBorder));
+            } else if (cmd == L"tile") {
+                dispatchAction(app, Action{ ActionKind::SetTiling, DrawerId::None, 0, 0.0f, true });
+            } else if (cmd == L"float") {
+                dispatchAction(app, Action{ ActionKind::SetTiling, DrawerId::None, 0, 0.0f, false });
+            } else if (cmd == L"retile") {
+                dispatchAction(app, Action::simple(ActionKind::RetileNow));
+            } else if (cmd == L"move1") {
+                dispatchAction(app, Action{ ActionKind::MoveActiveWindowToDesktop, DrawerId::None, 0 });
+            } else if (cmd == L"move2") {
+                dispatchAction(app, Action{ ActionKind::MoveActiveWindowToDesktop, DrawerId::None, 1 });
+            } else if (cmd == L"move3") {
+                dispatchAction(app, Action{ ActionKind::MoveActiveWindowToDesktop, DrawerId::None, 2 });
             } else if (cmd == L"elevate" || cmd == L"admin") {
                 dispatchAction(app, Action::simple(ActionKind::RestartElevated));
             } else if (cmd == L"startup") {
@@ -1828,6 +2412,7 @@ void dispatchAction(ShellApp& app, const Action& a) {
             saveConfig(app.state.config);
             resizeStaticSurfaces(app);
             updateAppBarPos(app);
+            app.wm.onWorkAreaChanged();
             updateWindowVisibility(app);
             markAllDirty(app);
             break;
@@ -1921,7 +2506,7 @@ void dispatchAction(ShellApp& app, const Action& a) {
         case ActionKind::RefreshWeather:
             app.weather.refreshNow();
             app.state.weather = app.weather.getInfo();
-            if (app.state.activeDrawer == DrawerId::Dashboard) app.dirtyDrawer = true;
+            if (app.dashboard.isVisibleOrAnimating()) app.dirtyDash = true;
             break;
 
         case ActionKind::PowerLock:
@@ -2256,7 +2841,14 @@ void applyCliArgs(ShellApp& app, const std::vector<std::wstring>& args) {
             else if (target == L"alttab")        openDrawer(app, DrawerId::AltTab);
             else if (target == L"notifications") openDrawer(app, DrawerId::Notifications);
             else if (target == L"tray")          openDrawer(app, DrawerId::Tray);
-            else if (target == L"none")          closeActiveDrawer(app);
+            else if (target == L"none") {
+                closeActiveDrawer(app);
+                if (app.state.dashboardVisible) {
+                    app.dashForceReveal = false;
+                    if (app.state.isOnDesktop) app.dashForceHideOnDesktop = true;
+                    setDashReveal(app, false);
+                }
+            }
         } else if (flag == L"--dock" && i + 1 < args.size()) {
             std::wstring mode = lowerCopy(args[++i]);
             if (mode == L"show") {
@@ -2296,10 +2888,17 @@ void onMetricsTimer(ShellApp& app) {
 
     // Detect external Win+Tab / Win+Ctrl+Arrow desktop switches cleanly
     if (app.workspaces.checkDesktopChangedAndNotify()) {
+        const GUID curId = app.workspaces.getCurrentDesktopId();
+        if (!IsEqualGUID(curId, app.lastDesktopId)) {
+            app.wm.onDesktopWillSwitch(app.lastDesktopId);
+            app.lastDesktopId = curId;
+            app.wm.onDesktopChanged(curId, app.workspaces.getCurrent());
+        }
         app.state.ws = app.workspaces.getInfo();
         syncDesktopNames(app);
         pinShellWindowsToAllDesktops(app);
-        app.power.enforceTaskbarHidden();
+        enforceTaskbarIfActive(app);
+        updateFullscreenState(app);
         raiseTopmost(app);
         app.dirtyBar = true;
         app.animating = true;
@@ -2324,11 +2923,17 @@ void onMetricsTimer(ShellApp& app) {
     // Fullscreen auto-hide (also politely suspends AppBar work area reservation)
     updateFullscreenState(app);
 
-    // Track whether user is on empty desktop -> auto-reveal Dock cleanly
+    // Track whether user is on empty desktop -> auto-reveal Dock & top Dashboard with identical rules
+    const bool onDesk = app.workspaces.isDesktopFocused();
+    const bool deskChanged = (onDesk != app.state.isOnDesktop);
+    if (deskChanged) {
+        app.state.isOnDesktop = onDesk;
+        if (!onDesk) {
+            app.dashForceHideOnDesktop = false;
+        }
+    }
     if (app.state.config.dockEnabled) {
-        bool onDesk = app.workspaces.isDesktopFocused();
-        if (onDesk != app.state.isOnDesktop) {
-            app.state.isOnDesktop = onDesk;
+        if (deskChanged) {
             if (onDesk || !app.state.config.dockAutoHide) {
                 setDockReveal(app, true);
             } else if (!app.dockForceReveal && !app.dock.isHoveringPanel()) {
@@ -2339,6 +2944,17 @@ void onMetricsTimer(ShellApp& app) {
                    !app.dock.isVisibleOrAnimating()) {
             setDockReveal(app, true);
         }
+    }
+    if (deskChanged) {
+        if ((onDesk && !app.dashForceHideOnDesktop) || !app.state.config.dockAutoHide) {
+            setDashReveal(app, true);
+        } else if (!app.dashForceReveal && !app.dashboard.isHoveringPanel()) {
+            setDashReveal(app, false);
+        }
+    } else if (!app.state.config.dockAutoHide && app.state.activeDrawer == DrawerId::None &&
+               !app.state.fullscreenHidden && app.state.shellVisible &&
+               !app.dashboard.isVisibleOrAnimating()) {
+        setDashReveal(app, true);
     }
 
     // Expire OSD
@@ -2392,15 +3008,60 @@ void onMetricsTimer(ShellApp& app) {
         app.dirtyBar = true;
     }
 
-    if (app.state.activeDrawer == DrawerId::Dashboard ||
-        app.state.activeDrawer == DrawerId::ControlCenter) {
+    if (app.dashboard.isVisibleOrAnimating()) {
+        app.dirtyDash = true;
+        app.animating = true;
+    }
+    if (app.state.activeDrawer == DrawerId::ControlCenter) {
         app.dirtyDrawer = true;
         app.animating = true;
     }
 }
 
+template <typename SetRevealFn>
+void stepEdgeReveal(bool autoHide, bool onDesktop,
+                    bool forceReveal, bool forceHideOnDesktop,
+                    bool isHovering, bool atEdge,
+                    bool isVisibleOrAnimating, bool revealTarget,
+                    uint64_t revealDelay, uint64_t hideDelay,
+                    uint64_t& revealHoverMs, uint64_t& leaveMs,
+                    uint64_t tNow, SetRevealFn&& setReveal) {
+    const bool keepAlways = !autoHide;
+    const bool deskWant = onDesktop && !forceHideOnDesktop;
+    const bool immediateWant = keepAlways || deskWant || forceReveal || isHovering;
+    if (immediateWant) {
+        leaveMs = 0;
+        revealHoverMs = 0;
+        if (!revealTarget) {
+            setReveal(true);
+        }
+    } else if (atEdge) {
+        leaveMs = 0;
+        if (!revealTarget) {
+            if (revealDelay == 0) {
+                setReveal(true);
+            } else if (revealHoverMs == 0) {
+                revealHoverMs = tNow;
+            } else if (tNow - revealHoverMs >= revealDelay) {
+                revealHoverMs = 0;
+                setReveal(true);
+            }
+        }
+    } else if (isVisibleOrAnimating) {
+        revealHoverMs = 0;
+        if (leaveMs == 0) {
+            leaveMs = tNow;
+        } else if (tNow - leaveMs >= hideDelay) {
+            leaveMs = 0;
+            setReveal(false);
+        }
+    } else {
+        revealHoverMs = 0;
+    }
+}
+
 void onEdgeTimer(ShellApp& app) {
-    if (!app.state.shellVisible || app.state.fullscreenHidden || app.state.activeDrawer != DrawerId::None) {
+    if (!app.state.shellVisible || app.state.fullscreenHidden) {
         app.edgeHoverTarget = DrawerId::None;
         return;
     }
@@ -2411,44 +3072,85 @@ void onEdgeTimer(ShellApp& app) {
     float py = static_cast<float>(pt.y);
     uint64_t tNow = nowMs();
 
+    const uint64_t hideDelay = static_cast<uint64_t>(std::clamp(app.state.config.dockHideDelayMs, 0, 3000));
+
+    // Bottom-edge opened Start menu / Launcher auto-hide when cursor leaves
+    if (app.state.activeDrawer == DrawerId::Launcher && (app.launcherEdgeOpened || app.launcherClosing)) {
+        const Rect botTrig = geom::bottomEdgeTriggerRect(app.state.monitorW, app.state.monitorH, app.state.config);
+        const bool inLauncherOrTrig = app.activeDrawerRect.contains(px, py) || botTrig.contains(px, py);
+
+        // Promote to explicit open if user starts typing or opens a context menu
+        if (app.launcherEdgeOpened &&
+            (!app.launcher.query().empty() || app.launcher.hasContextMenuOpen())) {
+            app.launcherEdgeOpened = false;
+            app.launcherClosing = false;
+            app.launcherLeaveMs = 0;
+            return;
+        }
+
+        if (inLauncherOrTrig) {
+            app.launcherLeaveMs = 0;
+            if (app.launcherClosing) {
+                // Smoothly reverse slide-down if cursor returns mid-hide
+                app.launcherClosing = false;
+                app.launcherEdgeOpened = true;
+                app.launcher.reopenFromClose(app.state);
+                app.dirtyDrawer = true;
+                app.dirtyFrame = true;
+                app.animating = true;
+            }
+        } else if (app.launcherEdgeOpened && !app.launcherClosing) {
+            if (app.launcherLeaveMs == 0) {
+                app.launcherLeaveMs = tNow;
+            } else if (tNow - app.launcherLeaveMs >= hideDelay) {
+                app.launcherEdgeOpened = false;
+                app.launcherLeaveMs = 0;
+                app.launcherClosing = true;
+                app.launcher.onClose();
+                app.dirtyDrawer = true;
+                app.dirtyFrame = true;
+                app.animating = true;
+            }
+        }
+        app.edgeHoverTarget = DrawerId::None;
+        return;
+    }
+
+    if (app.state.activeDrawer != DrawerId::None) {
+        app.edgeHoverTarget = DrawerId::None;
+        return;
+    }
+
+    const float trigW = std::clamp(app.state.config.dockEdgeTriggerWidth, 1.0f, 16.0f);
+    const uint64_t revealDelay = static_cast<uint64_t>(std::clamp(app.state.config.dockRevealDelayMs, 0, 1000));
+
     // Right-edge auto-hide Dock trigger (independent of edgeTriggers!)
     if (app.state.config.dockEnabled) {
-        const float trigW = std::clamp(app.state.config.dockEdgeTriggerWidth, 1.0f, 16.0f);
-        const uint64_t revealDelay = static_cast<uint64_t>(std::clamp(app.state.config.dockRevealDelayMs, 0, 1000));
-        const uint64_t hideDelay = static_cast<uint64_t>(std::clamp(app.state.config.dockHideDelayMs, 0, 3000));
-        bool atRightEdge = (px >= app.state.monitorW - trigW) &&
-                           (py >= app.state.monitorH * 0.14f && py <= app.state.monitorH * 0.86f);
-        bool keepAlways = !app.state.config.dockAutoHide;
-        bool immediateWant = keepAlways || app.state.isOnDesktop || app.dockForceReveal || app.dock.isHoveringPanel();
-        if (immediateWant) {
-            app.dockLeaveMs = 0;
-            app.dockRevealHoverMs = 0;
-            if (app.dock.revealProgress() < 0.01f && !app.dock.isVisibleOrAnimating()) {
-                setDockReveal(app, true);
-            }
-        } else if (atRightEdge) {
-            app.dockLeaveMs = 0;
-            if (app.dock.revealProgress() < 0.01f && !app.dock.isVisibleOrAnimating()) {
-                if (revealDelay == 0) {
-                    setDockReveal(app, true);
-                } else if (app.dockRevealHoverMs == 0) {
-                    app.dockRevealHoverMs = tNow;
-                } else if (tNow - app.dockRevealHoverMs >= revealDelay) {
-                    app.dockRevealHoverMs = 0;
-                    setDockReveal(app, true);
-                }
-            }
-        } else if (app.dock.isVisibleOrAnimating()) {
-            app.dockRevealHoverMs = 0;
-            if (app.dockLeaveMs == 0) {
-                app.dockLeaveMs = tNow;
-            } else if (tNow - app.dockLeaveMs >= hideDelay) {
-                app.dockLeaveMs = 0;
-                setDockReveal(app, false);
-            }
-        } else {
-            app.dockRevealHoverMs = 0;
-        }
+        const bool atRightEdge = (px >= app.state.monitorW - trigW) &&
+                                 (py >= app.state.monitorH * 0.14f && py <= app.state.monitorH * 0.86f);
+        stepEdgeReveal(app.state.config.dockAutoHide, app.state.isOnDesktop,
+                       app.dockForceReveal, false,
+                       app.dock.isHoveringPanel(), atRightEdge,
+                       app.dock.isVisibleOrAnimating(), app.dock.isRevealing(),
+                       revealDelay, hideDelay,
+                       app.dockRevealHoverMs, app.dockLeaveMs, tNow,
+                       [&app](bool show) { setDockReveal(app, show); });
+    }
+
+    // Top-edge auto-hide Dashboard (Calendar + Specs) — exact same hide/reveal rules as the right Dock
+    {
+        const Rect dashNom = DashboardModule::getNominalBounds(app.state);
+        const float topTrigH = std::clamp(std::max(trigW, app.state.config.edgeTriggerHeight), 2.0f, 16.0f);
+        const bool atTopEdge = (py <= topTrigH) && (px >= dashNom.left() && px <= dashNom.right());
+        const bool cursorInDash = app.dashboard.isVisibleOrAnimating() &&
+                                  app.dashboard.getPanelRect(app.state).contains(px, py);
+        stepEdgeReveal(app.state.config.dockAutoHide, app.state.isOnDesktop,
+                       app.dashForceReveal, app.dashForceHideOnDesktop,
+                       app.dashboard.isHoveringPanel() || cursorInDash, atTopEdge,
+                       app.dashboard.isVisibleOrAnimating(), app.dashboard.isRevealing(),
+                       revealDelay, hideDelay,
+                       app.dashRevealHoverMs, app.dashLeaveMs, tNow,
+                       [&app](bool show) { setDashReveal(app, show); });
     }
 
     if (!app.state.config.edgeTriggers) {
@@ -2457,9 +3159,7 @@ void onEdgeTimer(ShellApp& app) {
     }
 
     DrawerId hit = DrawerId::None;
-    if (geom::topEdgeTriggerRect(app.state.monitorW, app.state.monitorH, app.state.config).contains(px, py)) {
-        hit = DrawerId::Dashboard;
-    } else if (geom::bottomEdgeTriggerRect(app.state.monitorW, app.state.monitorH, app.state.config).contains(px, py)) {
+    if (geom::bottomEdgeTriggerRect(app.state.monitorW, app.state.monitorH, app.state.config).contains(px, py)) {
         hit = DrawerId::Launcher;
     }
 
@@ -2471,10 +3171,20 @@ void onEdgeTimer(ShellApp& app) {
             if (edgeDelay == 0) {
                 app.edgeHoverTarget = DrawerId::None;
                 openDrawer(app, hit);
+                if (hit == DrawerId::Launcher && app.state.activeDrawer == DrawerId::Launcher) {
+                    app.launcherEdgeOpened = true;
+                    app.launcherClosing = false;
+                    app.launcherLeaveMs = 0;
+                }
             }
         } else if (tNow - app.edgeHoverStartMs >= edgeDelay) {
             app.edgeHoverTarget = DrawerId::None;
             openDrawer(app, hit);
+            if (hit == DrawerId::Launcher && app.state.activeDrawer == DrawerId::Launcher) {
+                app.launcherEdgeOpened = true;
+                app.launcherClosing = false;
+                app.launcherLeaveMs = 0;
+            }
         }
     } else {
         app.edgeHoverTarget = DrawerId::None;
@@ -2505,9 +3215,20 @@ void stepAnimations(ShellApp& app, float dt) {
 
     if (app.state.activeDrawer != DrawerId::None) {
         if (auto* mod = getDrawerModule(app, app.state.activeDrawer)) {
+            const float prevLauncherProg = (app.state.activeDrawer == DrawerId::Launcher)
+                ? app.launcher.revealProgress() : 0.0f;
             if (mod->update(dt, app.state)) {
                 any = true;
                 app.dirtyDrawer = true;
+                if (app.state.activeDrawer == DrawerId::Launcher &&
+                    std::fabs(app.launcher.revealProgress() - prevLauncherProg) > 0.0005f) {
+                    app.dirtyFrame = true;
+                }
+            } else if (app.state.activeDrawer == DrawerId::Launcher && app.launcherClosing &&
+                       !app.launcher.isVisibleOrAnimating()) {
+                app.launcherClosing = false;
+                closeActiveDrawer(app);
+                any = true;
             }
         }
     }
@@ -2531,6 +3252,24 @@ void stepAnimations(ShellApp& app, float dt) {
             app.dirtyDock = true;
         } else if (!app.dock.isVisibleOrAnimating()) {
             app.dirtyDock = true; // hide DockWindow cleanly
+        }
+    }
+
+    if (app.dashboard.isVisibleOrAnimating()) {
+        const float prevProg = app.dashboard.revealProgress();
+        if (app.dashboard.update(dt, app.state)) {
+            any = true;
+            app.dirtyDash = true;
+            if (std::fabs(app.dashboard.revealProgress() - prevProg) > 0.0005f) {
+                app.dirtyFrame = true;
+            }
+        } else if (!app.dashboard.isVisibleOrAnimating()) {
+            app.dirtyDash = true; // hide DashWindow cleanly
+            app.dirtyFrame = true;
+            if (app.state.dashboardVisible) {
+                app.state.dashboardVisible = false;
+                app.dirtyBar = true;
+            }
         }
     }
 
@@ -2605,6 +3344,60 @@ LRESULT CALLBACK DockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int btn = (msg == WM_LBUTTONDOWN) ? 0 : 1;
             if (app.dock.onMouseDown(x, y, btn, app.state)) {
                 app.dirtyDock = true;
+                app.animating = true;
+            }
+            return 0;
+        }
+
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+LRESULT CALLBACK DashWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (!g_app) return DefWindowProcW(hwnd, msg, wp, lp);
+    auto& app = *g_app;
+
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT:
+            ValidateRect(hwnd, nullptr);
+            return 0;
+
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_MOUSEMOVE: {
+            if (!app.dashMouseTracked) {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                app.dashMouseTracked = true;
+            }
+            float x = static_cast<float>(GET_X_LPARAM(lp));
+            float y = static_cast<float>(GET_Y_LPARAM(lp));
+            if (app.dashboard.onMouseMove(x, y, app.state)) {
+                app.dirtyDash = true;
+                app.animating = true;
+            }
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            app.dashMouseTracked = false;
+            app.dashboard.onMouseLeave();
+            app.dirtyDash = true;
+            app.animating = true;
+            return 0;
+
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN: {
+            float x = static_cast<float>(GET_X_LPARAM(lp));
+            float y = static_cast<float>(GET_Y_LPARAM(lp));
+            int btn = (msg == WM_LBUTTONDOWN) ? 0 : 1;
+            if (app.dashboard.onMouseDown(x, y, btn, app.state)) {
+                app.dirtyDash = true;
                 app.animating = true;
             }
             return 0;
@@ -2818,6 +3611,11 @@ LRESULT CALLBACK DrawerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_KEYDOWN:
+            if (app.state.activeDrawer == DrawerId::Launcher && app.launcherEdgeOpened && wp != VK_ESCAPE) {
+                // Promote edge-opened Launcher to explicit once the user interacts via keyboard
+                app.launcherEdgeOpened = false;
+                app.launcherLeaveMs = 0;
+            }
             if (mod) {
                 bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -2835,6 +3633,10 @@ LRESULT CALLBACK DrawerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_CHAR:
+            if (app.state.activeDrawer == DrawerId::Launcher && app.launcherEdgeOpened) {
+                app.launcherEdgeOpened = false;
+                app.launcherLeaveMs = 0;
+            }
             if (mod && mod->onChar(static_cast<wchar_t>(wp), app.state)) {
                 app.dirtyDrawer = true;
                 app.animating = true;
@@ -2853,6 +3655,7 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     if (app.taskbarCreatedMsg != 0 && msg == app.taskbarCreatedMsg) {
         app.workspaces.onExplorerRestarted();
+        app.wm.onExplorerRestarted();
         pinShellWindowsToAllDesktops(app);
         app.appBarRegistered = false;
         if (app.state.config.reserveWorkArea && app.state.shellVisible && !app.state.fullscreenHidden) {
@@ -2899,6 +3702,9 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case kHotkeyAltTabSticky:
                     PostMessageW(hwnd, WM_APP_ALTTAB_STEP, 1, 1);
                     break;
+                case kHotkeyToggleTiling:
+                    dispatchAction(app, Action::simple(ActionKind::ToggleTiling));
+                    break;
                 case kHotkeyToggleShell:
                     dispatchAction(app, Action{ ActionKind::SetVisible, DrawerId::None, 0, 0.0f, !app.state.shellVisible });
                     break;
@@ -2920,6 +3726,8 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (nowMs() >= app.shellBootDeadlineMs) {
                     stopShellBootBurst(app);
                 }
+            } else if (wp == kTimerWmSettle) {
+                app.wm.onTimerTick(wp);
             } else if (wp == kTimerRefreshWins) {
                 KillTimer(hwnd, kTimerRefreshWins);
                 if (app.state.activeDrawer == DrawerId::AltTab) {
@@ -2981,6 +3789,19 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_APP_WM_STATE:
+            syncWmStatus(app);
+            updateFullscreenState(app);
+            return 0;
+
+        case WM_APP_TILING_TOGGLE:
+            dispatchAction(app, Action::simple(ActionKind::ToggleTiling));
+            return 0;
+
+        case WM_APP_DESKTOP_SWITCH:
+            switchDesktopSafe(app, static_cast<int>(wp));
+            return 0;
+
         case WM_APP_WORKSPACES: {
             int oldCur = app.state.ws.current;
             int oldCnt = app.state.ws.count;
@@ -2990,6 +3811,13 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app.dirtyBar = true;
             if (app.state.ws.current != oldCur || app.state.ws.count != oldCnt || app.state.ws.occupied != oldOcc) {
                 if (app.state.ws.current != oldCur || app.state.ws.count != oldCnt) {
+                    const GUID curId = app.workspaces.getCurrentDesktopId();
+                    if (!IsEqualGUID(curId, app.lastDesktopId)) {
+                        app.wm.onDesktopWillSwitch(app.lastDesktopId);
+                        app.lastDesktopId = curId;
+                        app.wm.onDesktopChanged(curId, app.workspaces.getCurrent());
+                        updateFullscreenState(app);
+                    }
                     pinShellWindowsToAllDesktops(app);
                     if (app.state.taskbarHidden) app.power.enforceTaskbarHidden();
                 }
@@ -3007,16 +3835,16 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_MEDIA:
             app.state.media = app.media.getInfo();
-            if (app.state.activeDrawer == DrawerId::Dashboard) {
-                app.dirtyDrawer = true;
+            if (app.dashboard.isVisibleOrAnimating()) {
+                app.dirtyDash = true;
                 app.animating = true;
             }
             return 0;
 
         case WM_APP_WEATHER:
             app.state.weather = app.weather.getInfo();
-            if (app.state.activeDrawer == DrawerId::Dashboard) {
-                app.dirtyDrawer = true;
+            if (app.dashboard.isVisibleOrAnimating()) {
+                app.dirtyDash = true;
             }
             return 0;
 
@@ -3098,6 +3926,7 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DISPLAYCHANGE:
             resizeStaticSurfaces(app);
+            app.wm.onWorkAreaChanged();
             enforceTaskbarIfActive(app);
             return 0;
 
@@ -3338,11 +4167,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
                                           0, 0, mw, mh, true, true, PassiveWndProc);
     app.dockHwnd = createOverlayWindow(hInstance, kDockClass, L"WinLite++ Dock",
                                        mw - 280, mh / 2 - 180, 280, 360, false, true, DockWndProc);
+    Rect dashNom = DashboardModule::getNominalBounds(app.state);
+    app.dashHwnd = createOverlayWindow(hInstance, kDashClass, L"WinLite++ Dashboard",
+                                       static_cast<int>(std::round(dashNom.x)),
+                                       static_cast<int>(std::round(dashNom.y)),
+                                       std::max(1, static_cast<int>(std::round(dashNom.w))),
+                                       292, false, true, DashWndProc);
 
     // Apply bulletproof hollow HRGNs BEFORE showing windows (zero click-blocking ever!)
     updateFrameRegion(app, true);
     applyRectsRegion(app.passiveHwnd, {});
     applyRectsRegion(app.dockHwnd, {});
+    applyRectsRegion(app.dashHwnd, {});
 
     app.frameSurface.init(app.gfx, app.frameHwnd, mw, mh, app.state.dpiScale);
     app.barSurface.init(app.gfx, app.barHwnd,
@@ -3352,6 +4188,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     app.drawerSurface.init(app.gfx, app.drawerHwnd, 560, 430, app.state.dpiScale);
     app.passiveSurface.init(app.gfx, app.passiveHwnd, mw, mh, app.state.dpiScale);
     app.dockSurface.init(app.gfx, app.dockHwnd, 280, 360, app.state.dpiScale);
+    app.dashSurface.init(app.gfx, app.dashHwnd,
+                         std::max(1, static_cast<int>(std::round(dashNom.w))),
+                         292, app.state.dpiScale);
 
     app.bar.layout(app.state);
     app.dashboard.layout(app.state);
@@ -3374,7 +4213,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     renderDirty(app);
 
     // Register AppBar work area so maximized apps respect the WinLite++ Bar & Frame!
-    if (app.state.config.reserveWorkArea) {
+    if (app.state.config.reserveWorkArea && !app.state.fullscreenHidden) {
         registerAppBar(app);
     }
 
@@ -3416,9 +4255,50 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
         if (app.msgHwnd) PostMessageW(app.msgHwnd, WM_APP_WORKSPACES, 0, 0);
     });
     app.state.ws = app.workspaces.getInfo();
+    app.lastDesktopId = app.workspaces.getCurrentDesktopId();
     syncDesktopNames(app);
     // Pin ALL shell windows to ALL Windows Virtual Desktops so Win+Tab never breaks clicks!
     pinShellWindowsToAllDesktops(app);
+
+    WmCallbacks wmCbs;
+    wmCbs.getCurrentDesktopId = [&app]() {
+        return app.workspaces.getCurrentDesktopId();
+    };
+    wmCbs.getWindowDesktopId = [&app](HWND hwnd, GUID& outId) {
+        return app.workspaces.getWindowDesktopId(hwnd, outId);
+    };
+    wmCbs.getDesktopIds = [&app]() {
+        return app.workspaces.getDesktopIds();
+    };
+    wmCbs.getWorkArea = [&app](HMONITOR hMon) -> RECT {
+        if (!hMon) {
+            hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        }
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        RECT rc{};
+        if (GetMonitorInfoW(hMon, &mi)) {
+            rc = mi.rcWork;
+            if (mi.dwFlags & MONITORINFOF_PRIMARY) {
+                const int t = static_cast<int>(std::round(geom::effectiveBorderThickness(app.state.config, false)));
+                const int bw = static_cast<int>(std::round(std::max(36.0f, app.state.config.barWidth)));
+                const int minLeft = mi.rcMonitor.left + t + bw;
+                const int minTop = mi.rcMonitor.top + t;
+                const int maxRight = mi.rcMonitor.right - t;
+                const int maxBottom = mi.rcMonitor.bottom - t;
+                if (rc.left < minLeft) rc.left = minLeft;
+                if (rc.top < minTop) rc.top = minTop;
+                if (rc.right > maxRight) rc.right = maxRight;
+                if (rc.bottom > maxBottom) rc.bottom = maxBottom;
+            }
+        }
+        return rc;
+    };
+    wmCbs.onStatusChanged = [&app](const WmStatus&) {
+        if (app.msgHwnd) PostMessageW(app.msgHwnd, WM_APP_WM_STATE, 0, 0);
+    };
+    app.wm.init(app.msgHwnd, static_cast<UINT>(kTimerWmSettle), buildWmConfig(app.state.config), std::move(wmCbs));
+    syncWmStatus(app);
 
     app.audio.init([&app](const AudioInfo&, bool showOsd) {
         if (showOsd) app.pendingAudioOsd.store(true);
@@ -3460,7 +4340,41 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     SetTimer(app.msgHwnd, kTimerMetrics, 1000, nullptr);
     SetTimer(app.msgHwnd, kTimerEdge, 200, nullptr);
 
-    // Event-driven 0%-idle-CPU / 100Hz-active message loop
+    // Event-driven 0%-idle-CPU / display-refresh-paced active message loop
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    constexpr DWORD kCreateWaitableTimerHighRes = 0x00000002;
+#else
+    constexpr DWORD kCreateWaitableTimerHighRes = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+#endif
+    auto paceNextFrame = [&app]() {
+        auto t0 = std::chrono::steady_clock::now();
+        HRESULT flushHr = DwmFlush();
+        float flushMs = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (FAILED(flushHr) || flushMs < 1.5f) {
+            if (++app.fastFlushStreak >= 2) {
+                if (!app.paceTimer) {
+                    app.paceTimer = CreateWaitableTimerExW(
+                        nullptr, nullptr, kCreateWaitableTimerHighRes, TIMER_ALL_ACCESS);
+                    if (!app.paceTimer) {
+                        app.paceTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+                    }
+                }
+                if (app.paceTimer) {
+                    const float periodMs = std::clamp(1000.0f / app.monitorRefreshHz, 2.7f, 33.3f);
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -static_cast<LONGLONG>(periodMs * 10000.0f);
+                    if (SetWaitableTimer(app.paceTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                        WaitForSingleObject(app.paceTimer, static_cast<DWORD>(periodMs + 4.0f));
+                    }
+                }
+            }
+        } else {
+            app.fastFlushStreak = 0;
+        }
+    };
+
+    bool justWokeFromIdle = false;
     MSG msg{};
     while (!app.quitting) {
         g_hookUiHeartbeatMs.store(nowMs(), std::memory_order_relaxed);
@@ -3477,14 +4391,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
 
             auto now = std::chrono::steady_clock::now();
             float dt = std::chrono::duration<float>(now - app.lastFrameTime).count();
-            app.lastFrameTime = now;
-            dt = std::clamp(dt, 0.001f, 0.033f);
+            const bool anyDirty = app.dirtyFrame || app.dirtyBar || app.dirtyDrawer ||
+                                  app.dirtyPassive || app.dirtyDock || app.dirtyDash;
+            if (justWokeFromIdle) {
+                justWokeFromIdle = false;
+                dt = std::clamp(1.0f / app.monitorRefreshHz, 0.004f, 0.025f);
+                app.lastFrameTime = now;
+            } else if (!anyDirty && dt < 0.001f) {
+                paceNextFrame();
+                continue;
+            } else {
+                app.lastFrameTime = now;
+                dt = std::clamp(dt, 0.001f, 0.05f);
+            }
 
             stepAnimations(app, dt);
             renderDirty(app);
 
-            // Sync smoothly to display refresh (100Hz) without ever stalling input forever
-            DwmFlush();
+            if (app.animating) {
+                paceNextFrame();
+            }
         } else {
             renderDirty(app);
             if (!GetMessageW(&msg, nullptr, 0, 0)) {
@@ -3498,6 +4424,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             app.lastFrameTime = std::chrono::steady_clock::now();
+            justWokeFromIdle = true;
         }
     }
 
@@ -3506,6 +4433,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     KillTimer(app.msgHwnd, kTimerMetrics);
     KillTimer(app.msgHwnd, kTimerEdge);
     KillTimer(app.msgHwnd, kTimerRefreshWins);
+    KillTimer(app.msgHwnd, kTimerWmSettle);
 
     if (app.fsEventHookMin) {
         UnhookWinEvent(app.fsEventHookMin);
@@ -3538,9 +4466,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     app.tray.shutdown();
     app.apps.stop();
     app.audio.shutdown();
+    app.wm.shutdown();
     app.workspaces.shutdown();
     app.sysinfo.shutdown();
 
+    app.dashSurface.shutdown();
     app.dockSurface.shutdown();
     app.passiveSurface.shutdown();
     app.drawerSurface.shutdown();
@@ -3548,12 +4478,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     app.frameSurface.shutdown();
     app.gfx.shutdown();
 
+    if (app.dashHwnd)    DestroyWindow(app.dashHwnd);
     if (app.dockHwnd)    DestroyWindow(app.dockHwnd);
     if (app.passiveHwnd) DestroyWindow(app.passiveHwnd);
     if (app.drawerHwnd)  DestroyWindow(app.drawerHwnd);
     if (app.barHwnd)     DestroyWindow(app.barHwnd);
     if (app.frameHwnd)   DestroyWindow(app.frameHwnd);
     if (app.msgHwnd)     DestroyWindow(app.msgHwnd);
+
+    if (app.paceTimer) {
+        CloseHandle(app.paceTimer);
+        app.paceTimer = nullptr;
+    }
 
     g_app = nullptr;
     if (mutex) CloseHandle(mutex);

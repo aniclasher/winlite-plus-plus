@@ -51,13 +51,16 @@ Rect OsdModule::getBounds(const AppState& state) const {
     if (!state.config.osdEnabled || (showAnim_ <= 0.002f && !state.osd.active)) {
         return {};
     }
+    const bool isTiling = (state.osd.active ? state.osd.kind : lastKind_) == OsdKind::Tiling;
+    const float w = isTiling ? kTilingWidth : kWidth;
+    const float h = isTiling ? kTilingHeight : kHeight;
     float b = effectiveBorder(state);
     float shadowPad = 10.0f;
     return {
-        state.monitorW - b - kRightGap - kWidth - shadowPad,
-        (state.monitorH - kHeight) * 0.5f - shadowPad,
-        kWidth + shadowPad * 2.0f + kRightGap,
-        kHeight + shadowPad * 2.0f
+        state.monitorW - b - kRightGap - w - shadowPad,
+        (state.monitorH - h) * 0.5f - shadowPad,
+        w + shadowPad * 2.0f + kRightGap,
+        h + shadowPad * 2.0f
     };
 }
 
@@ -100,6 +103,44 @@ void OsdModule::render(RenderCtx& ctx, const AppState& state) {
     const float alpha = clamp01(showAnim_);
     // Smooth slide-in from right edge
     const float slideX = (1.0f - alpha) * 28.0f;
+
+    const OsdKind renderKind = state.osd.active ? state.osd.kind : lastKind_;
+    if (renderKind == OsdKind::Tiling) {
+        const float radius = kTilingHeight * 0.5f;
+        Rect pill = { shadowPad + slideX, shadowPad, kTilingWidth, kTilingHeight };
+        const bool isFloating = state.osd.muted || (state.osd.value < 0.5f);
+
+        ctx.pushOpacity(alpha);
+        ctx.drawSoftShadow(pill, radius, 8.0f, 0.24f * alpha);
+        Color bg = p.surfaceContainer.withAlpha(clampf(state.config.surfaceAlpha + 0.03f, 0.90f, 1.0f));
+        ctx.fillRoundedRect(pill, radius, bg);
+        ctx.strokeRoundedRect(pill.inset(0.5f), radius - 0.5f, 1.0f,
+                              isFloating ? p.outlineVariant.mulAlpha(0.55f) : p.primary.mulAlpha(0.45f));
+
+        const Color iconCol = isFloating ? p.onSurfaceVariant : p.primary;
+        const float icx = pill.x + 24.0f;
+        const float icy = pill.centerY();
+        if (!isFloating) {
+            const float x0 = icx - 7.5f;
+            const float y0 = icy - 6.0f;
+            ctx.fillRoundedRect({ x0, y0, 7.0f, 12.0f }, 1.8f, iconCol);
+            ctx.fillRoundedRect({ x0 + 9.0f, y0, 6.0f, 12.0f }, 1.8f, iconCol.withAlpha(0.88f));
+        } else {
+            const Rect backSq{ icx - 2.0f, icy - 6.5f, 9.0f, 9.0f };
+            const Rect frontSq{ icx - 7.0f, icy - 2.5f, 9.0f, 9.0f };
+            ctx.strokeRoundedRect(backSq, 1.8f, 1.4f, iconCol.withAlpha(0.75f));
+            ctx.fillRoundedRect(frontSq, 1.8f, bg);
+            ctx.strokeRoundedRect(frontSq, 1.8f, 1.5f, iconCol);
+        }
+
+        Rect textRect = { pill.x + 40.0f, pill.y, pill.w - 52.0f, pill.h };
+        ctx.drawText(isFloating ? L"Floating" : L"Tiled", textRect, 13.5f,
+                     FontWeight::SemiBold, isFloating ? p.onSurface : p.primary,
+                     HAlign::Left, VAlign::Center, FontFamily::Sans, false, false);
+
+        ctx.popOpacity();
+        return;
+    }
 
     Rect pill = { shadowPad + slideX, shadowPad, kWidth, kHeight };
 

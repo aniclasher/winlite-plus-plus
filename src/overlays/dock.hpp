@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../common.hpp"
+#include "../core/anim.hpp"
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -25,13 +27,16 @@ public:
     // Auto-show / auto-hide control API for main.cpp
     void setRevealTarget(bool show, const AppState& state);
     bool isVisibleOrAnimating() const noexcept;
-    float revealProgress() const noexcept { return revealT_; }
+    bool isRevealing() const noexcept { return revealTarget_; }
+    float revealProgress() const noexcept { return clamp01(revealSpring_.value()); }
     bool isHoveringPanel() const noexcept {
         return hoverSlot_ >= 0 || hoverPinBtn_ || flyoutOpen_ || hoverInsideFlyout_;
     }
 
     // Exact screen-space rectangle of the visible dock pill (excludes left tooltip/flyout gutter)
     Rect getDockPanelRect(const AppState& state) const;
+    // Unshifted target screen-space rectangle of the dock pill (for stable HRGN updates)
+    Rect getTargetPanelRect(const AppState& state) const;
 
 private:
     static constexpr int kMaxPinnedSlots = 9;
@@ -97,6 +102,8 @@ private:
         FlyoutLayout flyout;
     };
 
+    static float clamp01(float v) noexcept { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+    const std::vector<DisplayEntry>& getCachedEntries(const AppState& state, int& outPinnedCount, int& outRunningCount) const;
     std::vector<DisplayEntry> buildEntries(const AppState& state, int& outPinnedCount, int& outRunningCount) const;
     int findEntryIndexByKey(const std::vector<DisplayEntry>& entries, const std::wstring& key) const;
     DockLayout computeLayout(const AppState& state) const;
@@ -105,9 +112,16 @@ private:
     void drawFlyout(RenderCtx& ctx, const DockLayout& L, const AppState& state) const;
 
     bool revealTarget_ = false;
-    float revealT_ = 0.0f;       // 0 = tucked off right edge, 1 = fully visible
-    float slideAnim_ = 0.0f;     // eased position 0..1 (supports slight overshoot)
+    SpringValue revealSpring_{ 0.0f, 210.0f, 24.5f }; // plush glide-in / damped glide-out
+    float opacityT_ = 0.0f;      // linear progress 0..1 for continuous reversal
+    float opacity_ = 0.0f;       // smoothstep(opacityT_), hits exact 1.0f for zero-layer fast path
     int hoverSlot_ = -1;
+
+    mutable std::vector<DisplayEntry> cachedEntries_;
+    mutable int cachedPinnedCount_ = 0;
+    mutable int cachedRunningCount_ = 0;
+    mutable uint64_t cachedSig_ = 0;
+    mutable bool cacheValid_ = false;
     bool hoverPinBtn_ = false;
     bool hoverInsideFlyout_ = false;
 

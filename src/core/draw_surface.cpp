@@ -87,6 +87,21 @@ struct TextFormatKeyHash {
     }
 };
 
+struct FilletKey {
+    int radiusPx;
+    Corner corner;
+
+    bool operator==(const FilletKey& o) const noexcept {
+        return radiusPx == o.radiusPx && corner == o.corner;
+    }
+};
+
+struct FilletKeyHash {
+    size_t operator()(const FilletKey& k) const noexcept {
+        return (std::hash<int>{}(k.radiusPx) << 2) ^ static_cast<size_t>(k.corner);
+    }
+};
+
 } // namespace
 
 // ============================================================================
@@ -110,6 +125,10 @@ struct GraphicsDevice::Impl {
 
     // Cached text formats
     std::unordered_map<TextFormatKey, ComPtr<IDWriteTextFormat>, TextFormatKeyHash> textFormats;
+    // Cached tabular figures typography
+    ComPtr<IDWriteTypography> tabularTypography;
+    // Cached concave fillet geometries keyed by (radiusPx, Corner)
+    std::unordered_map<FilletKey, ComPtr<ID2D1PathGeometry>, FilletKeyHash> filletCache;
     // Cached round-cap stroke style
     ComPtr<ID2D1StrokeStyle> roundCapStyle;
     // Per-device HICON bitmap cache (note: ID2D1Bitmap is bound to a DeviceContext's target device;
@@ -184,6 +203,82 @@ struct GraphicsDevice::Impl {
         return raw;
     }
 
+    IDWriteTypography* getTabularTypography() {
+        if (tabularTypography) return tabularTypography.Get();
+        if (!dwriteFactory) return nullptr;
+        ComPtr<IDWriteTypography> typo;
+        if (FAILED(dwriteFactory->CreateTypography(&typo)) || !typo) return nullptr;
+        DWRITE_FONT_FEATURE feat{};
+        feat.nameTag = DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES;
+        feat.parameter = 1;
+        if (FAILED(typo->AddFontFeature(feat))) return nullptr;
+        tabularTypography = std::move(typo);
+        return tabularTypography.Get();
+    }
+
+    ID2D1PathGeometry* getFilletGeometry(int radiusPx, Corner solidCorner) {
+        if (!d2dFactory || radiusPx <= 0) return nullptr;
+        FilletKey key{ radiusPx, solidCorner };
+        auto it = filletCache.find(key);
+        if (it != filletCache.end()) return it->second.Get();
+
+        if (filletCache.size() >= 32) {
+            filletCache.clear();
+        }
+
+        const float r = static_cast<float>(radiusPx);
+        ComPtr<ID2D1PathGeometry> path;
+        if (FAILED(d2dFactory->CreatePathGeometry(&path)) || !path) return nullptr;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(path->Open(&sink)) || !sink) return nullptr;
+
+        D2D1_ARC_SEGMENT arc{};
+        arc.size = D2D1::SizeF(r, r);
+        arc.rotationAngle = 0.0f;
+        arc.arcSize = D2D1_ARC_SIZE_SMALL;
+
+        switch (solidCorner) {
+            case Corner::TL:
+                sink->BeginFigure(D2D1::Point2F(0.0f, 0.0f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(r, 0.0f));
+                arc.point = D2D1::Point2F(0.0f, r);
+                arc.sweepDirection = D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE;
+                sink->AddArc(arc);
+                break;
+
+            case Corner::TR:
+                sink->BeginFigure(D2D1::Point2F(r, 0.0f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(r, r));
+                arc.point = D2D1::Point2F(0.0f, 0.0f);
+                arc.sweepDirection = D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE;
+                sink->AddArc(arc);
+                break;
+
+            case Corner::BR:
+                sink->BeginFigure(D2D1::Point2F(r, r), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(0.0f, r));
+                arc.point = D2D1::Point2F(r, 0.0f);
+                arc.sweepDirection = D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE;
+                sink->AddArc(arc);
+                break;
+
+            case Corner::BL:
+                sink->BeginFigure(D2D1::Point2F(0.0f, r), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(0.0f, 0.0f));
+                arc.point = D2D1::Point2F(r, r);
+                arc.sweepDirection = D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE;
+                sink->AddArc(arc);
+                break;
+        }
+
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (FAILED(sink->Close())) return nullptr;
+
+        ID2D1PathGeometry* raw = path.Get();
+        filletCache.emplace(key, std::move(path));
+        return raw;
+    }
+
     ID2D1Bitmap* getOrLoadIcon(HICON hIcon, ID2D1DeviceContext* dc) {
         if (!hIcon || !dc || !wicFactory) return nullptr;
         auto it = iconCache.find(hIcon);
@@ -230,7 +325,36 @@ struct RenderCtxImpl {
 
     std::vector<D2D1_MATRIX_3X2_F> transformStack;
     std::vector<ComPtr<ID2D1Layer>> layerStack;
-    int clipLayerCount = 0;
+    std::vector<ComPtr<ID2D1Layer>> layerPool;
+    std::vector<bool> layerPushed;
+
+    ComPtr<ID2D1Layer> acquireLayer() {
+        if (!layerPool.empty()) {
+            ComPtr<ID2D1Layer> layer = std::move(layerPool.back());
+            layerPool.pop_back();
+            return layer;
+        }
+        ComPtr<ID2D1Layer> layer;
+        if (!dc || FAILED(dc->CreateLayer(nullptr, &layer))) return nullptr;
+        return layer;
+    }
+
+    void releaseLayer(ComPtr<ID2D1Layer>&& layer) {
+        if (layer && layerPool.size() < 16) {
+            layerPool.push_back(std::move(layer));
+        }
+    }
+
+    void popTrackedLayer() {
+        if (layerPushed.empty()) return;
+        bool pushed = layerPushed.back();
+        layerPushed.pop_back();
+        if (!pushed || layerStack.empty()) return;
+        if (dc) dc->PopLayer();
+        ComPtr<ID2D1Layer> layer = std::move(layerStack.back());
+        layerStack.pop_back();
+        releaseLayer(std::move(layer));
+    }
 
     void setColor(const Color& c) {
         if (brush) brush->SetColor(toD2D(c));
@@ -354,8 +478,7 @@ bool GraphicsDevice::init(const ShellConfig& cfg) {
 
 void GraphicsDevice::shutdown() {
     if (!impl_) return;
-    impl_->iconCache.clear();
-    impl_->textFormats.clear();
+    clearCaches();
     impl_->roundCapStyle.Reset();
     impl_->wicFactory.Reset();
     impl_->dwriteFactory.Reset();
@@ -387,6 +510,20 @@ void GraphicsDevice::setFontConfig(const std::wstring& sans, const std::wstring&
 
 void GraphicsDevice::clearIconCache() {
     if (impl_) impl_->iconCache.clear();
+}
+
+void GraphicsDevice::clearCaches() {
+    if (!impl_) return;
+    impl_->iconCache.clear();
+    impl_->textFormats.clear();
+    impl_->filletCache.clear();
+    impl_->tabularTypography.Reset();
+}
+
+void GraphicsDevice::commit() {
+    if (impl_ && impl_->dcompDevice) {
+        impl_->dcompDevice->Commit();
+    }
 }
 
 // ============================================================================
@@ -533,8 +670,11 @@ bool DrawSurface::resize(int width, int height, float dpiScale) {
 RenderCtx* DrawSurface::beginDraw(const Color& clearColor) {
     if (!isValid()) return nullptr;
     impl_->ctxImpl.transformStack.clear();
-    impl_->ctxImpl.layerStack.clear();
-    impl_->ctxImpl.clipLayerCount = 0;
+    while (!impl_->ctxImpl.layerStack.empty()) {
+        impl_->ctxImpl.releaseLayer(std::move(impl_->ctxImpl.layerStack.back()));
+        impl_->ctxImpl.layerStack.pop_back();
+    }
+    impl_->ctxImpl.layerPushed.clear();
 
     impl_->dc->BeginDraw();
     impl_->inDraw = true;
@@ -549,28 +689,32 @@ RenderCtx* DrawSurface::beginDraw(const Color& clearColor) {
     return &ctx_;
 }
 
-bool DrawSurface::endDraw(bool waitVSync) {
+bool DrawSurface::endDraw(bool waitVSync, bool autoCommit) {
     if (!isValid() || !impl_->inDraw) return false;
 
     // Drain any unbalanced transforms/layers gracefully
     while (!impl_->ctxImpl.layerStack.empty()) {
         impl_->dc->PopLayer();
+        impl_->ctxImpl.releaseLayer(std::move(impl_->ctxImpl.layerStack.back()));
         impl_->ctxImpl.layerStack.pop_back();
     }
+    impl_->ctxImpl.layerPushed.clear();
     impl_->ctxImpl.transformStack.clear();
 
     HRESULT hr = impl_->dc->EndDraw();
     impl_->inDraw = false;
     if (hr == D2DERR_RECREATE_TARGET) {
+        impl_->ctxImpl.layerPool.clear();
         return false;
     }
 
     HRESULT phr = impl_->swapChain->Present(waitVSync ? 1 : 0, 0);
     if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+        impl_->ctxImpl.layerPool.clear();
         return false;
     }
 
-    if (impl_->dev && impl_->dev->dcompDevice) {
+    if (autoCommit && impl_->dev && impl_->dev->dcompDevice) {
         impl_->dev->dcompDevice->Commit();
     }
     return SUCCEEDED(hr) && SUCCEEDED(phr);
@@ -778,59 +922,24 @@ void RenderCtx::strokeArc(float cx, float cy, float radius, float startDeg, floa
 void RenderCtx::fillConcaveFillet(float x, float y, float r, Corner solidCorner, const Color& col) {
     if (!impl_ || r <= 0.25f || col.a <= 0.001f) return;
 
-    ComPtr<ID2D1PathGeometry> path;
-    if (FAILED(impl_->dev->d2dFactory->CreatePathGeometry(&path)) || !path) return;
-    ComPtr<ID2D1GeometrySink> sink;
-    if (FAILED(path->Open(&sink)) || !sink) return;
+    const int radiusPx = std::max(1, static_cast<int>(std::lround(r)));
+    ID2D1PathGeometry* path = impl_->dev->getFilletGeometry(radiusPx, solidCorner);
+    if (!path) return;
 
-    D2D1_ARC_SEGMENT arc{};
-    arc.size = D2D1::SizeF(r, r);
-    arc.rotationAngle = 0.0f;
-    arc.arcSize = D2D1_ARC_SIZE_SMALL;
+    D2D1_MATRIX_3X2_F prevTf;
+    impl_->dc->GetTransform(&prevTf);
 
-    switch (solidCorner) {
-        case Corner::TL:
-            // Filled corner is (x, y); arc curves concavely from (x+r, y) to (x, y+r) centered at (x+r, y+r)
-            sink->BeginFigure(D2D1::Point2F(x, y), D2D1_FIGURE_BEGIN_FILLED);
-            sink->AddLine(D2D1::Point2F(x + r, y));
-            arc.point = D2D1::Point2F(x, y + r);
-            arc.sweepDirection = D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE;
-            sink->AddArc(arc);
-            break;
-
-        case Corner::TR:
-            // Filled corner is (x+r, y); arc from (x+r, y+r) to (x, y) centered at (x, y+r)
-            sink->BeginFigure(D2D1::Point2F(x + r, y), D2D1_FIGURE_BEGIN_FILLED);
-            sink->AddLine(D2D1::Point2F(x + r, y + r));
-            arc.point = D2D1::Point2F(x, y);
-            arc.sweepDirection = D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE;
-            sink->AddArc(arc);
-            break;
-
-        case Corner::BR:
-            // Filled corner is (x+r, y+r); arc from (x, y+r) to (x+r, y) centered at (x, y)
-            sink->BeginFigure(D2D1::Point2F(x + r, y + r), D2D1_FIGURE_BEGIN_FILLED);
-            sink->AddLine(D2D1::Point2F(x, y + r));
-            arc.point = D2D1::Point2F(x + r, y);
-            arc.sweepDirection = D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE;
-            sink->AddArc(arc);
-            break;
-
-        case Corner::BL:
-            // Filled corner is (x, y+r); arc from (x, y) to (x+r, y+r) centered at (x+r, y)
-            sink->BeginFigure(D2D1::Point2F(x, y + r), D2D1_FIGURE_BEGIN_FILLED);
-            sink->AddLine(D2D1::Point2F(x, y));
-            arc.point = D2D1::Point2F(x + r, y + r);
-            arc.sweepDirection = D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE;
-            sink->AddArc(arc);
-            break;
+    const float rf = static_cast<float>(radiusPx);
+    if (std::fabs(r - rf) > 0.001f) {
+        const float s = r / rf;
+        impl_->dc->SetTransform(D2D1::Matrix3x2F::Scale(s, s) * D2D1::Matrix3x2F::Translation(x, y) * prevTf);
+    } else {
+        impl_->dc->SetTransform(D2D1::Matrix3x2F::Translation(x, y) * prevTf);
     }
 
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-    sink->Close();
-
     impl_->setColor(col);
-    impl_->dc->FillGeometry(path.Get(), impl_->brush);
+    impl_->dc->FillGeometry(path, impl_->brush);
+    impl_->dc->SetTransform(prevTf);
 }
 
 void RenderCtx::drawFrameWithCutout(float w, float h, float thickness, float innerRounding, const Color& col) {
@@ -934,14 +1043,9 @@ void RenderCtx::drawText(const std::wstring& text, const Rect& r, float size,
         return;
     }
 
-    ComPtr<IDWriteTypography> typo;
-    if (SUCCEEDED(impl_->dev->dwriteFactory->CreateTypography(&typo)) && typo) {
-        DWRITE_FONT_FEATURE feat{};
-        feat.nameTag = DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES;
-        feat.parameter = 1;
-        typo->AddFontFeature(feat);
+    if (IDWriteTypography* typo = impl_->dev->getTabularTypography()) {
         DWRITE_TEXT_RANGE range{ 0, static_cast<UINT32>(text.size()) };
-        layout->SetTypography(typo.Get(), range);
+        layout->SetTypography(typo, range);
     }
 
     impl_->dc->DrawTextLayout(D2D1::Point2F(r.x, r.y), layout.Get(), impl_->brush,
@@ -1279,22 +1383,28 @@ void RenderCtx::pushClipRounded(const Rect& r, float radius) {
     if (!impl_) return;
     ComPtr<ID2D1RoundedRectangleGeometry> geom;
     if (FAILED(impl_->dev->d2dFactory->CreateRoundedRectangleGeometry(
-            toD2DRounded(r, radius, radius), &geom)) || !geom) return;
+            toD2DRounded(r, radius, radius), &geom)) || !geom) {
+        impl_->layerPushed.push_back(false);
+        return;
+    }
 
-    ComPtr<ID2D1Layer> layer;
-    if (FAILED(impl_->dc->CreateLayer(nullptr, &layer)) || !layer) return;
+    ComPtr<ID2D1Layer> layer = impl_->acquireLayer();
+    if (!layer) {
+        impl_->layerPushed.push_back(false);
+        return;
+    }
 
     D2D1_LAYER_PARAMETERS lp = D2D1::LayerParameters(
         toD2DRect(r), geom.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         D2D1::IdentityMatrix(), 1.0f, nullptr, D2D1_LAYER_OPTIONS_NONE);
     impl_->dc->PushLayer(&lp, layer.Get());
     impl_->layerStack.push_back(std::move(layer));
+    impl_->layerPushed.push_back(true);
 }
 
 void RenderCtx::popClip() {
-    if (!impl_ || impl_->layerStack.empty()) return;
-    impl_->dc->PopLayer();
-    impl_->layerStack.pop_back();
+    if (!impl_) return;
+    impl_->popTrackedLayer();
 }
 
 void RenderCtx::pushTranslate(float dx, float dy) {
@@ -1330,19 +1440,26 @@ void RenderCtx::popTransform() {
 
 void RenderCtx::pushOpacity(float alpha) {
     if (!impl_) return;
-    ComPtr<ID2D1Layer> layer;
-    if (FAILED(impl_->dc->CreateLayer(nullptr, &layer)) || !layer) return;
+    if (alpha >= 0.995f) {
+        impl_->layerPushed.push_back(false);
+        return;
+    }
+    ComPtr<ID2D1Layer> layer = impl_->acquireLayer();
+    if (!layer) {
+        impl_->layerPushed.push_back(false);
+        return;
+    }
     D2D1_LAYER_PARAMETERS lp = D2D1::LayerParameters(
         D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         D2D1::IdentityMatrix(), std::clamp(alpha, 0.0f, 1.0f), nullptr, D2D1_LAYER_OPTIONS_NONE);
     impl_->dc->PushLayer(&lp, layer.Get());
     impl_->layerStack.push_back(std::move(layer));
+    impl_->layerPushed.push_back(true);
 }
 
 void RenderCtx::popOpacity() {
-    if (!impl_ || impl_->layerStack.empty()) return;
-    impl_->dc->PopLayer();
-    impl_->layerStack.pop_back();
+    if (!impl_) return;
+    impl_->popTrackedLayer();
 }
 
 void RenderCtx::drawSoftShadow(const Rect& r, float radius, float spread, float alpha) {

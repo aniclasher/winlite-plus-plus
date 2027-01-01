@@ -156,7 +156,7 @@ std::wstring formatPct(float pct) {
 // Smooth exponential approach that snaps when converged so update() stops ticking!
 bool smoothApproach(float& cur, float target, float dt, float rate) noexcept {
     const float diff = target - cur;
-    if (std::fabs(diff) < 0.08f) {
+    if (std::fabs(diff) < 0.25f) {
         cur = target;
         return false;
     }
@@ -205,15 +205,74 @@ bool DashboardModule::LocalTween::step(float dt) noexcept {
 DashboardModule::DashboardModule() {
     refreshDateTimeCache();
     computeLayout(lay_);
-    openT_.snap(0.0f);
-    alphaT_.snap(0.0f);
+    revealSpring_.snap(0.0f);
+    opacityT_ = opacity_ = 0.0f;
 }
 
-Rect DashboardModule::getBounds(const AppState& state) const {
+float DashboardModule::currentSlideY() const noexcept {
+    const float maxOvershoot = kOvershootPad / (kHeight + 10.0f);
+    const float eased = clampf(revealSpring_.value(), 0.0f, 1.0f + maxOvershoot);
+    return -(1.0f - eased) * (kHeight + 10.0f);
+}
+
+Rect DashboardModule::getNominalBounds(const AppState& state) {
     const float bt = effBorder(state);
     const float w = std::min(kWidth, std::max(400.0f, state.monitorW - 120.0f));
     const float x = (state.monitorW - w) * 0.5f;
     return { x, bt, w, kHeight };
+}
+
+Rect DashboardModule::getBounds(const AppState& state) const {
+    if (!isVisibleOrAnimating()) return {};
+    Rect nom = getNominalBounds(state);
+    nom.h += kOvershootPad;
+    return nom;
+}
+
+Rect DashboardModule::getPanelRect(const AppState& state) const {
+    if (!isVisibleOrAnimating()) return {};
+    Rect nom = getNominalBounds(state);
+    const float slideY = currentSlideY();
+    const float visibleH = clampf(kHeight + slideY, 0.0f, kHeight + kOvershootPad);
+    if (visibleH <= 0.5f) return {};
+    return { nom.x, nom.y, nom.w, visibleH };
+}
+
+void DashboardModule::setRevealTarget(bool show, const AppState& state) {
+    if (revealTarget_ != show) {
+        revealTarget_ = show;
+        isOpen_ = show;
+        if (show) {
+            revealSpring_.setParams(210.0f, 24.5f);
+            refreshDateTimeCache();
+            computeLayout(lay_);
+            if (!initialized_) {
+                cpuAnim_ = state.sys.cpuPercent;
+                ramAnim_ = state.sys.ramPercent;
+                diskAnim_ = state.sys.diskPercent;
+                batAnim_ = state.sys.batteryPercent;
+                initialized_ = true;
+            }
+        } else {
+            revealSpring_.setParams(260.0f, 31.0f);
+            pointerInside_ = false;
+            hover_ = HoverTarget::None;
+            refreshHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
+            playHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
+            weatherHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
+        }
+        const float scale = state.config.animScale;
+        if (scale <= 0.05f) {
+            revealSpring_.snap(show ? 1.0f : 0.0f);
+            opacityT_ = opacity_ = show ? 1.0f : 0.0f;
+        } else {
+            revealSpring_.setTarget(show ? 1.0f : 0.0f);
+        }
+    }
+}
+
+bool DashboardModule::isVisibleOrAnimating() const noexcept {
+    return revealTarget_ || revealSpring_.isActive() || revealSpring_.value() > 0.004f || opacity_ > 0.004f;
 }
 
 void DashboardModule::computeLayout(DashLayout& out) const {
@@ -311,44 +370,62 @@ void DashboardModule::layout(const AppState& state) {
 }
 
 void DashboardModule::onOpen(const AppState& state) {
-    isOpen_ = true;
-    refreshDateTimeCache();
-    computeLayout(lay_);
-    if (!initialized_) {
-        cpuAnim_ = state.sys.cpuPercent;
-        ramAnim_ = state.sys.ramPercent;
-        diskAnim_ = state.sys.diskPercent;
-        batAnim_ = state.sys.batteryPercent;
-        initialized_ = true;
-    }
-    const float scale = state.config.animScale;
-    openT_.to(1.0f, AnimCurve::ExpressiveDefaultSpatial, scale);
-    alphaT_.to(1.0f, AnimCurve::ExpressiveFastEffects, scale);
+    setRevealTarget(true, state);
     state.animTick();
     state.redraw();
 }
 
 void DashboardModule::onClose() {
+    revealTarget_ = false;
     isOpen_ = false;
+    revealSpring_.setParams(260.0f, 31.0f);
+    revealSpring_.setTarget(0.0f);
+    pointerInside_ = false;
     hover_ = HoverTarget::None;
     refreshHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
     playHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
     weatherHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
-    openT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
-    alphaT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
 }
 
 bool DashboardModule::update(float dt, const AppState& state) {
     refreshDateTimeCache();
 
+    dt = clampf(dt, 0.0005f, 0.05f);
+    const float rawScale = state.config.animScale;
+    const float scale = (rawScale > 0.05f) ? rawScale : 1.0f;
     bool animating = false;
-    animating |= openT_.step(dt);
-    animating |= alphaT_.step(dt);
+
+    // Velocity-preserving plush spring slide + continuous smoothstep opacity fade (matches DockModule)
+    if (rawScale <= 0.05f) {
+        revealSpring_.snap(revealTarget_ ? 1.0f : 0.0f);
+        opacityT_ = opacity_ = revealTarget_ ? 1.0f : 0.0f;
+    } else {
+        const float springDt = dt / clampf(rawScale, 0.25f, 3.0f);
+        animating |= revealSpring_.update(springDt);
+        if (!revealTarget_ && !revealSpring_.isActive() && revealSpring_.value() <= 0.004f) {
+            revealSpring_.snap(0.0f);
+        }
+        const float opDur = (revealTarget_ ? 0.30f : 0.24f) * scale;
+        const float opStep = dt / std::max(0.05f, opDur);
+        const float opTarget = revealTarget_ ? 1.0f : 0.0f;
+        if (std::fabs(opacityT_ - opTarget) > 0.001f) {
+            if (opacityT_ < opTarget) opacityT_ = std::min(opTarget, opacityT_ + opStep);
+            else opacityT_ = std::max(opTarget, opacityT_ - opStep);
+            animating = true;
+        } else {
+            opacityT_ = opTarget;
+        }
+        const float t = clamp01(opacityT_);
+        opacity_ = t * t * (3.0f - 2.0f * t);
+        if (revealTarget_ && opacity_ >= 0.995f) opacity_ = 1.0f;
+        else if (!revealTarget_ && opacity_ <= 0.005f) opacity_ = 0.0f;
+    }
+
     animating |= refreshHoverT_.step(dt);
     animating |= playHoverT_.step(dt);
     animating |= weatherHoverT_.step(dt);
 
-    const bool visible = isOpen_ || openT_.current > 0.005f || alphaT_.current > 0.005f;
+    const bool visible = isVisibleOrAnimating();
     if (visible) {
         animating |= smoothApproach(cpuAnim_, clampf(state.sys.cpuPercent, 0.0f, 100.0f), dt, 7.0f);
         animating |= smoothApproach(ramAnim_, clampf(state.sys.ramPercent, 0.0f, 100.0f), dt, 7.0f);
@@ -369,7 +446,7 @@ bool DashboardModule::update(float dt, const AppState& state) {
             }
         }
 
-        if (isOpen_ && state.media.available && state.media.playing) {
+        if (revealTarget_ && state.media.available && state.media.playing) {
             eqPhase_ = std::fmod(eqPhase_ + dt * 4.8f, 6.2831853f * 4.0f);
             animating = true;
         }
@@ -379,34 +456,32 @@ bool DashboardModule::update(float dt, const AppState& state) {
 }
 
 void DashboardModule::render(RenderCtx& ctx, const AppState& state) {
-    const float alpha = clamp01(alphaT_.current);
-    const float openVal = openT_.current;
-    // Allow static direct renders in case openT_ wasn't driven yet while activeDrawer is Dashboard
-    const bool drawFallback = (!initialized_ || (!isOpen_ && state.activeDrawer == DrawerId::Dashboard && alpha < 0.01f));
-    const float effAlpha = drawFallback ? 1.0f : alpha;
-    const float effOpen = drawFallback ? 1.0f : openVal;
+    if (!isVisibleOrAnimating()) return;
 
+    const float effAlpha = (opacity_ >= 0.995f) ? 1.0f : clamp01(opacity_);
     if (effAlpha <= 0.005f) return;
 
     const Palette& p = state.palette;
-    const float slideY = (1.0f - effOpen) * -22.0f;
+    const float slideY = currentSlideY();
     const float sx = (ctx.width() > 0.0f) ? (ctx.width() / kWidth) : 1.0f;
 
     ctx.pushOpacity(effAlpha);
-    ctx.pushTranslate(0.0f, slideY);
+    ctx.pushClipRect({ 0.0f, 0.0f, std::max(kWidth, ctx.width()), kHeight + kOvershootPad });
     if (std::fabs(sx - 1.0f) > 0.005f) {
         ctx.pushScale(sx, 1.0f, 0.0f, 0.0f);
     }
+    ctx.pushTranslate(0.0f, slideY);
 
     // Drawer base surface (top corners square to melt into border fillets, bottom corners R=drawerCornerRadius)
     const float cornerR = clampf(state.config.drawerCornerRadius, 0.0f, 36.0f);
-    ctx.pushClipRect(lay_.root);
-    fillTopAttachedDrawer(ctx, lay_.root, cornerR, p.surface.withAlpha(state.config.surfaceAlpha));
+    const Color bg = p.surface.withAlpha(state.config.surfaceAlpha);
+    // Top extension hides any gap against the top screen border during bouncy overshoot
+    ctx.fillRect({ 0.0f, -24.0f, kWidth, 24.0f + std::min(cornerR, kHeight * 0.5f) }, bg);
+    fillTopAttachedDrawer(ctx, lay_.root, cornerR, bg);
 
     // Subtle inner bottom rim highlight
     ctx.strokeRoundedRect({ 0.5f, -cornerR, kWidth - 1.0f, kHeight + cornerR - 0.5f },
                           cornerR, 1.0f, p.outlineVariant.withAlpha(0.18f));
-    ctx.popClipRect();
 
     renderHeader(ctx, state, lay_);
     renderMediaCard(ctx, state, lay_);
@@ -414,10 +489,11 @@ void DashboardModule::render(RenderCtx& ctx, const AppState& state) {
     renderCalendarCard(ctx, state, lay_);
     renderGaugesCard(ctx, state, lay_);
 
+    ctx.popTransform();
     if (std::fabs(sx - 1.0f) > 0.005f) {
         ctx.popTransform();
     }
-    ctx.popTransform();
+    ctx.popClipRect();
     ctx.popOpacity();
 }
 
@@ -737,15 +813,9 @@ void DashboardModule::renderGaugesCard(RenderCtx& ctx, const AppState& state, co
     ctx.fillRoundedRect(gc, 18.0f, p.surfaceContainer);
     ctx.strokeRoundedRect(gc, 18.0f, 1.0f, p.outlineVariant.withAlpha(0.14f));
 
-    ctx.drawText(L"System", { gc.x + 14.0f, gc.y + 10.0f, 100.0f, 18.0f },
+    ctx.drawText(L"System", { gc.x + 14.0f, gc.y + 10.0f, gc.w - 28.0f, 18.0f },
                  13.0f, FontWeight::SemiBold, p.onSurface,
                  HAlign::Left, VAlign::Center, FontFamily::Sans, false, false);
-
-    if (!state.sys.computerName.empty()) {
-        ctx.drawText(state.sys.computerName, { gc.right() - 104.0f, gc.y + 10.0f, 90.0f, 18.0f },
-                     10.0f, FontWeight::Medium, p.onSurfaceVariant.withAlpha(0.70f),
-                     HAlign::Right, VAlign::Center, FontFamily::Sans, true, false);
-    }
 
     const Color track = p.surfaceContainerHighest;
 
@@ -814,14 +884,24 @@ void DashboardModule::renderGaugesCard(RenderCtx& ctx, const AppState& state, co
 }
 
 bool DashboardModule::onMouseMove(float x, float y, const AppState& state) {
+    const Rect nom = getNominalBounds(state);
+    const float sx = (nom.w > 1.0f) ? (nom.w / kWidth) : 1.0f;
+    const float slideY = currentSlideY();
+    const float lx = x / sx;
+    const float ly = y - slideY;
+
+    const bool inside = isVisibleOrAnimating() && lay_.root.contains(lx, ly);
+    const bool insideChanged = (inside != pointerInside_);
+    pointerInside_ = inside;
+
     const HoverTarget prev = hover_;
-    if (lay_.refreshBtn.contains(x, y))         hover_ = HoverTarget::Refresh;
-    else if (lay_.prevBtn.contains(x, y))       hover_ = HoverTarget::Prev;
-    else if (lay_.playBtn.contains(x, y))       hover_ = HoverTarget::PlayPause;
-    else if (lay_.nextBtn.contains(x, y))       hover_ = HoverTarget::Next;
-    else if (lay_.progressBar.contains(x, y))   hover_ = HoverTarget::ProgressBar;
-    else if (lay_.weatherCard.contains(x, y))   hover_ = HoverTarget::WeatherCard;
-    else                                        hover_ = HoverTarget::None;
+    if (lay_.refreshBtn.contains(lx, ly))         hover_ = HoverTarget::Refresh;
+    else if (lay_.prevBtn.contains(lx, ly))       hover_ = HoverTarget::Prev;
+    else if (lay_.playBtn.contains(lx, ly))       hover_ = HoverTarget::PlayPause;
+    else if (lay_.nextBtn.contains(lx, ly))       hover_ = HoverTarget::Next;
+    else if (lay_.progressBar.contains(lx, ly))   hover_ = HoverTarget::ProgressBar;
+    else if (lay_.weatherCard.contains(lx, ly))   hover_ = HoverTarget::WeatherCard;
+    else                                          hover_ = HoverTarget::None;
 
     if (hover_ != prev) {
         const float scale = state.config.animScale;
@@ -832,10 +912,11 @@ bool DashboardModule::onMouseMove(float x, float y, const AppState& state) {
         state.redraw();
         return true;
     }
-    return false;
+    return insideChanged;
 }
 
 void DashboardModule::onMouseLeave() {
+    pointerInside_ = false;
     hover_ = HoverTarget::None;
     refreshHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
     playHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
@@ -844,28 +925,35 @@ void DashboardModule::onMouseLeave() {
 
 bool DashboardModule::onMouseDown(float x, float y, int button, const AppState& state) {
     if (button != 0) return false;
+    const Rect nom = getNominalBounds(state);
+    const float sx = (nom.w > 1.0f) ? (nom.w / kWidth) : 1.0f;
+    const float slideY = currentSlideY();
+    const float lx = x / sx;
+    const float ly = y - slideY;
 
-    if (lay_.refreshBtn.contains(x, y) || lay_.weatherCard.contains(x, y)) {
+    if (!lay_.root.contains(lx, ly)) return false;
+
+    if (lay_.refreshBtn.contains(lx, ly) || lay_.weatherCard.contains(lx, ly)) {
         refreshSpinDeg_ = 1.0f; // Immediate visual kick
         state.emit(Action::simple(ActionKind::RefreshWeather));
         state.animTick();
         state.redraw();
         return true;
     }
-    if (lay_.prevBtn.contains(x, y)) {
+    if (lay_.prevBtn.contains(lx, ly)) {
         state.emit(Action::simple(ActionKind::MediaPrev));
         return true;
     }
-    if (lay_.playBtn.contains(x, y)) {
+    if (lay_.playBtn.contains(lx, ly)) {
         state.emit(Action::simple(ActionKind::MediaPlayPause));
         return true;
     }
-    if (lay_.nextBtn.contains(x, y)) {
+    if (lay_.nextBtn.contains(lx, ly)) {
         state.emit(Action::simple(ActionKind::MediaNext));
         return true;
     }
-    if (lay_.progressBar.contains(x, y) && state.media.available && state.media.durationSec > 0.5) {
-        const float t = clamp01((x - lay_.progressBar.x) / std::max(1.0f, lay_.progressBar.w));
+    if (lay_.progressBar.contains(lx, ly) && state.media.available && state.media.durationSec > 0.5) {
+        const float t = clamp01((lx - lay_.progressBar.x) / std::max(1.0f, lay_.progressBar.w));
         Action a;
         a.kind = ActionKind::MediaSeek;
         a.floatVal = static_cast<float>(t * state.media.durationSec);

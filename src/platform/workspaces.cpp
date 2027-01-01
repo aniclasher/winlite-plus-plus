@@ -178,6 +178,7 @@ struct WorkspaceService::Impl {
 
     bool comOwned = false;
     int minDisplayedCount = 1;
+    int realCount = 1;
     DWORD ignoredPid = GetCurrentProcessId();
     uint64_t lastNameTickMs = 0;
     HWND lastNameHwnd = nullptr;
@@ -370,12 +371,17 @@ struct WorkspaceService::Impl {
         currentId = {};
         haveCurrent = false;
 
-        bool needReconnect = false;
-        if (!vdmi) {
-            initComInterfaces();
-        }
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!vdmi) {
+                initComInterfaces();
+            }
+            if (!vdmi) return;
 
-        if (vdmi) {
+            bool needReconnect = false;
+            desktopIds.clear();
+            currentId = {};
+            haveCurrent = false;
+
             IVirtualDesktop10* curDesk = nullptr;
             HRESULT hrCur = vdmi->GetCurrentDesktop(&curDesk);
             if (isComDisconnected(hrCur)) {
@@ -409,9 +415,14 @@ struct WorkspaceService::Impl {
                     arr->Release();
                 }
             }
-        }
 
-        if (needReconnect) {
+            if (!needReconnect) {
+                if (!desktopIds.empty()) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    realCount = static_cast<int>(desktopIds.size());
+                }
+                return;
+            }
             initComInterfaces();
         }
     }
@@ -688,6 +699,210 @@ int WorkspaceService::getCurrent() const {
     return impl_->info.current;
 }
 
+int WorkspaceService::getRealCount() const {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!impl_->vdmi) {
+            impl_->initComInterfaces();
+        }
+        if (!impl_->vdmi) {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            return impl_->realCount;
+        }
+
+        UINT count = 0;
+        HRESULT hr = impl_->vdmi->GetCount(&count);
+        if (isComDisconnected(hr)) {
+            impl_->initComInterfaces();
+            continue;
+        }
+        if (SUCCEEDED(hr)) {
+            int real = static_cast<int>(count);
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            impl_->realCount = real;
+            return real;
+        }
+        break;
+    }
+
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->realCount;
+}
+
+GUID WorkspaceService::getCurrentDesktopId() const {
+    GUID currentId = {};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!impl_->vdmi) {
+            impl_->initComInterfaces();
+        }
+        if (!impl_->vdmi) return {};
+
+        IVirtualDesktop10* curDesk = nullptr;
+        HRESULT hr = impl_->vdmi->GetCurrentDesktop(&curDesk);
+        if (isComDisconnected(hr)) {
+            impl_->initComInterfaces();
+            continue;
+        }
+        if (SUCCEEDED(hr) && curDesk) {
+            HRESULT hrId = curDesk->GetID(&currentId);
+            curDesk->Release();
+            if (SUCCEEDED(hrId)) {
+                return currentId;
+            }
+        }
+        return {};
+    }
+    return {};
+}
+
+std::vector<GUID> WorkspaceService::getDesktopIds() const {
+    std::vector<GUID> ids;
+    GUID currentId = {};
+    bool haveCurrent = false;
+    impl_->queryDesktopIds(ids, currentId, haveCurrent);
+    return ids;
+}
+
+bool WorkspaceService::getWindowDesktopId(HWND hwnd, GUID& outId) const {
+    outId = {};
+    if (!hwnd || !IsWindow(hwnd)) return false;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!impl_->vdm) {
+            impl_->initComInterfaces();
+        }
+        if (!impl_->vdm) return false;
+
+        GUID wid = {};
+        HRESULT hr = impl_->vdm->GetWindowDesktopId(hwnd, &wid);
+        if (isComDisconnected(hr)) {
+            impl_->initComInterfaces();
+            continue;
+        }
+        if (SUCCEEDED(hr) && !isNullGuid(wid)) {
+            outId = wid;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+int WorkspaceService::getWindowDesktopIndex(HWND hwnd) const {
+    GUID wid = {};
+    if (!getWindowDesktopId(hwnd, wid)) return -1;
+
+    std::vector<GUID> desktopIds;
+    GUID currentId = {};
+    bool haveCurrent = false;
+    impl_->queryDesktopIds(desktopIds, currentId, haveCurrent);
+    if (desktopIds.empty()) return -1;
+
+    return impl_->findDesktopIndex(desktopIds, wid);
+}
+
+bool WorkspaceService::moveWindowToDesktop(HWND hwnd, int index) {
+    if (!hwnd || !IsWindow(hwnd) || index < 0) return false;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!impl_->vdmi || !impl_->viewCol) {
+            impl_->initComInterfaces();
+        }
+        if (!impl_->vdmi || !impl_->viewCol) return false;
+
+        IObjectArray* arr = nullptr;
+        HRESULT hr = impl_->vdmi->GetDesktops(&arr);
+        if (isComDisconnected(hr)) {
+            impl_->initComInterfaces();
+            continue;
+        }
+        if (FAILED(hr) || !arr) return false;
+
+        UINT count = 0;
+        arr->GetCount(&count);
+        {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            impl_->realCount = static_cast<int>(count);
+        }
+        if (static_cast<UINT>(index) >= count) {
+            arr->Release();
+            return false;
+        }
+
+        IVirtualDesktop10* target = nullptr;
+        hr = arr->GetAt(static_cast<UINT>(index), kIidVirtualDesktop19044,
+                        reinterpret_cast<void**>(&target));
+        arr->Release();
+        if (isComDisconnected(hr)) {
+            impl_->initComInterfaces();
+            continue;
+        }
+        if (FAILED(hr) || !target) return false;
+
+        IUnknown* view = nullptr;
+        hr = impl_->viewCol->GetViewForHwnd(hwnd, &view);
+        if (isComDisconnected(hr)) {
+            target->Release();
+            impl_->initComInterfaces();
+            continue;
+        }
+        if (FAILED(hr) || !view) {
+            target->Release();
+            return false;
+        }
+
+        hr = impl_->vdmi->MoveViewToDesktop(view, target);
+        view->Release();
+        target->Release();
+        if (isComDisconnected(hr)) {
+            impl_->initComInterfaces();
+            continue;
+        }
+        if (SUCCEEDED(hr)) {
+            impl_->refreshAll(true);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool WorkspaceService::moveActiveWindowToDesktop(int index) {
+    HWND target = GetForegroundWindow();
+    DWORD ignorePidVal = 0;
+    HWND cachedActive = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        ignorePidVal = impl_->ignoredPid;
+        cachedActive = impl_->info.activeHwnd;
+    }
+
+    if (target) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(target, &pid);
+        if (pid == 0 || pid == ignorePidVal || pid == GetCurrentProcessId()) {
+            target = cachedActive;
+        }
+    } else {
+        target = cachedActive;
+    }
+
+    if (!target || !IsWindow(target)) return false;
+
+    std::wstring cls = getWindowClassName(target);
+    if (isIgnoredShellClass(cls)) return false;
+
+    return moveWindowToDesktop(target, index);
+}
+
+bool WorkspaceService::isWindowCloakedForDesktop(HWND hwnd) const {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD cloaked = 0;
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) {
+        return false;
+    }
+    return (cloaked & DWM_CLOAKED_SHELL) != 0;
+}
+
 void WorkspaceService::setMinDisplayedCount(int minCount) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->minDisplayedCount = std::max(1, minCount);
@@ -700,6 +915,11 @@ void WorkspaceService::setIgnoredProcessId(DWORD pid) {
 
 bool WorkspaceService::switchTo(int index) {
     if (index < 0) return false;
+
+    int realCount = getRealCount();
+    if (realCount <= 0 || index >= realCount) {
+        return false;
+    }
 
     bool switchedViaCom = false;
     int curIdx = 0;
@@ -722,15 +942,21 @@ bool WorkspaceService::switchTo(int index) {
         if (SUCCEEDED(hr) && arr) {
             UINT count = 0;
             arr->GetCount(&count);
-            if (static_cast<UINT>(index) < count) {
-                IVirtualDesktop10* target = nullptr;
-                if (SUCCEEDED(arr->GetAt(static_cast<UINT>(index), kIidVirtualDesktop19044,
-                                         reinterpret_cast<void**>(&target))) && target) {
-                    if (SUCCEEDED(impl_->vdmi->SwitchDesktop(target))) {
-                        switchedViaCom = true;
-                    }
-                    target->Release();
+            {
+                std::lock_guard<std::mutex> lock(impl_->mutex);
+                impl_->realCount = static_cast<int>(count);
+            }
+            if (static_cast<UINT>(index) >= count) {
+                arr->Release();
+                return false;
+            }
+            IVirtualDesktop10* target = nullptr;
+            if (SUCCEEDED(arr->GetAt(static_cast<UINT>(index), kIidVirtualDesktop19044,
+                                     reinterpret_cast<void**>(&target))) && target) {
+                if (SUCCEEDED(impl_->vdmi->SwitchDesktop(target))) {
+                    switchedViaCom = true;
                 }
+                target->Release();
             }
             arr->Release();
         }
@@ -753,7 +979,7 @@ bool WorkspaceService::switchTo(int index) {
 bool WorkspaceService::cycle(int delta) {
     if (delta == 0) return true;
     WorkspaceInfo snap = getInfo();
-    int count = std::max(1, snap.count);
+    int count = std::max(1, getRealCount());
     int target = ((snap.current + delta) % count + count) % count;
     return switchTo(target);
 }

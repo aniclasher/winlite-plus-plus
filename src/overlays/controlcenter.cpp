@@ -382,11 +382,7 @@ void ControlCenterModule::renderMainView(RenderCtx& ctx, const LayoutRects& L, c
             }
         }
 
-        std::wstring sub;
-        if (!state.sys.computerName.empty()) {
-            sub = state.sys.computerName + L"  \u2022  ";
-        }
-        sub += formatUptime(state.sys.uptimeSeconds);
+        std::wstring sub = formatUptime(state.sys.uptimeSeconds);
         ctx.drawText(sub, { textX, L.header.y + 23.0f, maxTextW, 16.0f },
                      11.0f, FontWeight::Regular, p.onSurfaceVariant,
                      HAlign::Left, VAlign::Center, FontFamily::Sans, true, true);

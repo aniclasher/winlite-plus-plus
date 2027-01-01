@@ -321,6 +321,14 @@ std::wstring normalizeWeatherUnit(const std::wstring& u) {
     return L"C";
 }
 
+std::wstring normalizeTilingLayout(const std::wstring& l) {
+    std::wstring low;
+    low.reserve(l.size());
+    for (wchar_t c : l) low.push_back(static_cast<wchar_t>(towlower(c)));
+    if (low == L"dwindle") return L"dwindle";
+    return L"master";
+}
+
 void applyJsonToConfig(const JsonValue& root, ShellConfig& cfg) {
     // Theme & frame
     cfg.darkMode                = root.getBool("darkMode", cfg.darkMode);
@@ -397,6 +405,15 @@ void applyJsonToConfig(const JsonValue& root, ShellConfig& cfg) {
     cfg.weatherRefreshMinutes          = std::clamp(static_cast<int>(root.getNum("weatherRefreshMinutes", cfg.weatherRefreshMinutes)), 5, 240);
     cfg.diagnosticsLog                 = root.getBool("diagnosticsLog", cfg.diagnosticsLog);
 
+    // Tiling Window Manager
+    cfg.tilingEnabled                  = root.getBool("tilingEnabled", cfg.tilingEnabled);
+    cfg.tilingGapPx                    = std::clamp(static_cast<int>(root.getNum("tilingGapPx", cfg.tilingGapPx)), 0, 48);
+    cfg.tilingOuterGapPx               = std::clamp(static_cast<int>(root.getNum("tilingOuterGapPx", cfg.tilingOuterGapPx)), 0, 64);
+    cfg.tilingMasterRatio              = std::clamp(static_cast<float>(root.getNum("tilingMasterRatio", cfg.tilingMasterRatio)), 0.25f, 0.80f);
+    cfg.tilingLayout                   = normalizeTilingLayout(root.getWStr("tilingLayout", cfg.tilingLayout));
+    cfg.tilingRespectMaximized         = root.getBool("tilingRespectMaximized", cfg.tilingRespectMaximized);
+    cfg.tilingRestoreOnDisable         = root.getBool("tilingRestoreOnDisable", cfg.tilingRestoreOnDisable);
+
     if (const JsonValue* hk = root.getObj("hotkeys")) {
         cfg.hotkeys.launcher      = hk->getWStr("launcher", cfg.hotkeys.launcher);
         cfg.hotkeys.dashboard     = hk->getWStr("dashboard", cfg.hotkeys.dashboard);
@@ -404,6 +421,7 @@ void applyJsonToConfig(const JsonValue& root, ShellConfig& cfg) {
         cfg.hotkeys.session       = hk->getWStr("session", cfg.hotkeys.session);
         cfg.hotkeys.toggleShell   = hk->getWStr("toggleShell", cfg.hotkeys.toggleShell);
         cfg.hotkeys.exitShell     = hk->getWStr("exitShell", cfg.hotkeys.exitShell);
+        cfg.hotkeys.toggleTiling  = hk->getWStr("toggleTiling", cfg.hotkeys.toggleTiling);
     }
 }
 
@@ -540,13 +558,21 @@ bool saveConfig(const ShellConfig& cfg, const std::wstring& customPath) {
     out << "  \"weatherUnit\": \"" << jsonEscape(wideToUtf8(normalizeWeatherUnit(cfg.weatherUnit))) << "\",\n";
     out << "  \"weatherRefreshMinutes\": " << cfg.weatherRefreshMinutes << ",\n";
     out << "  \"diagnosticsLog\": " << (cfg.diagnosticsLog ? "true" : "false") << ",\n";
+    out << "  \"tilingEnabled\": " << (cfg.tilingEnabled ? "true" : "false") << ",\n";
+    out << "  \"tilingGapPx\": " << cfg.tilingGapPx << ",\n";
+    out << "  \"tilingOuterGapPx\": " << cfg.tilingOuterGapPx << ",\n";
+    out << "  \"tilingMasterRatio\": " << cfg.tilingMasterRatio << ",\n";
+    out << "  \"tilingLayout\": \"" << jsonEscape(wideToUtf8(normalizeTilingLayout(cfg.tilingLayout))) << "\",\n";
+    out << "  \"tilingRespectMaximized\": " << (cfg.tilingRespectMaximized ? "true" : "false") << ",\n";
+    out << "  \"tilingRestoreOnDisable\": " << (cfg.tilingRestoreOnDisable ? "true" : "false") << ",\n";
     out << "  \"hotkeys\": {\n";
     out << "    \"launcher\": \"" << jsonEscape(wideToUtf8(cfg.hotkeys.launcher)) << "\",\n";
     out << "    \"dashboard\": \"" << jsonEscape(wideToUtf8(cfg.hotkeys.dashboard)) << "\",\n";
     out << "    \"controlCenter\": \"" << jsonEscape(wideToUtf8(cfg.hotkeys.controlCenter)) << "\",\n";
     out << "    \"session\": \"" << jsonEscape(wideToUtf8(cfg.hotkeys.session)) << "\",\n";
     out << "    \"toggleShell\": \"" << jsonEscape(wideToUtf8(cfg.hotkeys.toggleShell)) << "\",\n";
-    out << "    \"exitShell\": \"" << jsonEscape(wideToUtf8(cfg.hotkeys.exitShell)) << "\"\n";
+    out << "    \"exitShell\": \"" << jsonEscape(wideToUtf8(cfg.hotkeys.exitShell)) << "\",\n";
+    out << "    \"toggleTiling\": \"" << jsonEscape(wideToUtf8(cfg.hotkeys.toggleTiling)) << "\"\n";
     out << "  }\n";
     out << "}\n";
 

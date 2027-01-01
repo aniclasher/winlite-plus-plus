@@ -41,6 +41,7 @@ private:
         Brand,
         WorkspacePill,
         WorkspaceDot,
+        Tiling,
         ActiveWindow,
         Clock,
         TrayChevron,
@@ -75,6 +76,7 @@ private:
         Rect wsContainerRect{};
         std::array<Rect, kMaxWsDots> wsDotRects{};
         int wsCount = 0;
+        Rect tilingRect{};
         Rect activeWinRect{};
         Rect clockRect{};
         Rect trayChevronRect{};
@@ -119,6 +121,8 @@ private:
     LocalTween brandHoverT_{};
     LocalTween brandOpenT_{};
     LocalTween brandRotT_{};
+    LocalTween tilingHoverT_{};
+    LocalTween tilingOnT_{};
     std::array<LocalTween, kMaxWsDots> wsHeightT_{};
     std::array<LocalTween, kMaxWsDots> wsWidthT_{};
     std::array<LocalTween, kMaxWsDots> wsActiveT_{};

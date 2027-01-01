@@ -32,7 +32,7 @@ Unicode true
 !define APP_EXE         "winlite-pp.exe"
 !define APP_HOOK_DLL    "winlite-pp-hook.dll"
 !define APP_PUBLISHER   "WinLite++"
-!define APP_URL         "https://github.com/aniclasher/winlite-pp"
+!define APP_URL         "https://github.com/aniclasher/winlite-plus-plus"
 !define UNINST_KEY      "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
 !define RUN_KEY         "Software\Microsoft\Windows\CurrentVersion\Run"
 !define SERIALIZE_KEY   "Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize"

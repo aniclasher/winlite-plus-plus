@@ -21,6 +21,8 @@ public:
 private:
     static constexpr float kWidth = 54.0f;
     static constexpr float kHeight = 196.0f;
+    static constexpr float kTilingWidth = 122.0f;
+    static constexpr float kTilingHeight = 44.0f;
     static constexpr float kRightGap = 12.0f;
     static constexpr float kPillRadius = 24.0f;
 

@@ -216,6 +216,11 @@ void BarModule::computeLayout(const AppState& state, BarLayout& out) const {
         dy += dh + wsGap;
     }
 
+    // Tiling mode toggle pill right under workspace container (28x24px)
+    const float tilingW = 28.0f;
+    const float tilingH = 24.0f;
+    out.tilingRect = { cx - tilingW * 0.5f, out.wsContainerRect.bottom() + 8.0f, tilingW, tilingH };
+
     // Bottom: Power button (optional)
     const float powerSize = 34.0f;
     float bottomCursor = h - 8.0f;
@@ -271,7 +276,7 @@ void BarModule::computeLayout(const AppState& state, BarLayout& out) const {
     out.clockRect = { cx - clockW * 0.5f, clockY, clockW, clockH };
 
     // Center: Active window indicator filling remaining vertical space
-    const float awTop = out.wsContainerRect.bottom() + 12.0f;
+    const float awTop = out.tilingRect.bottom() + 10.0f;
     const float awBot = out.clockRect.top() - 12.0f;
     const float awH = awBot - awTop;
     if (awH >= 36.0f) {
@@ -300,6 +305,7 @@ void BarModule::layout(const AppState& state) {
         lastDrawer_ = state.activeDrawer;
         brandOpenT_.snap(state.activeDrawer == DrawerId::Launcher ? 1.0f : 0.0f);
         brandRotT_.snap(state.activeDrawer == DrawerId::Launcher ? 45.0f : 0.0f);
+        tilingOnT_.snap(state.tilingEnabled ? 1.0f : 0.0f);
         clockOpenT_.snap(state.activeDrawer == DrawerId::Dashboard ? 1.0f : 0.0f);
         trayOpenT_.snap(state.activeDrawer == DrawerId::Tray ? 1.0f : 0.0f);
         trayRotT_.snap(state.activeDrawer == DrawerId::Tray ? 180.0f : 0.0f);
@@ -368,9 +374,14 @@ bool BarModule::update(float dt, const AppState& state) {
     }
 
     // Step UI element hover/open tweens
+    tilingOnT_.to(state.tilingEnabled ? 1.0f : 0.0f, AnimCurve::ExpressiveFastEffects, scale);
+    clockOpenT_.to((state.activeDrawer == DrawerId::Dashboard || state.dashboardVisible) ? 1.0f : 0.0f,
+                   AnimCurve::ExpressiveFastEffects, scale);
     animating |= brandHoverT_.step(dt);
     animating |= brandOpenT_.step(dt);
     animating |= brandRotT_.step(dt);
+    animating |= tilingHoverT_.step(dt);
+    animating |= tilingOnT_.step(dt);
     animating |= clockHoverT_.step(dt);
     animating |= clockOpenT_.step(dt);
     animating |= trayHoverT_.step(dt);
@@ -479,6 +490,54 @@ void BarModule::render(RenderCtx& ctx, const AppState& state) {
                     ctx.fillCircle(cx, cy, 2.0f, p.onPrimary.withAlpha(0.42f * act));
                 }
             }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2b. Tiling / Floating Mode Toggle Pill (28x24px)
+    // ------------------------------------------------------------------------
+    {
+        const Rect& tr = layout_.tilingRect;
+        const float hov = clamp01(tilingHoverT_.current);
+        const float on  = clamp01(tilingOnT_.current);
+        const float rad = tr.h * 0.5f;
+
+        Color baseBg = Color::lerp(
+            p.surfaceContainer.withAlpha(0.90f),
+            p.surfaceContainerHigh,
+            hov * 0.85f);
+        Color bg = Color::lerp(baseBg, p.primaryContainer.withAlpha(0.95f), on);
+        Color border = Color::lerp(
+            p.outlineVariant.withAlpha(0.18f + 0.14f * hov),
+            p.primary.withAlpha(0.50f),
+            on);
+        ctx.fillRoundedRect(tr, rad, bg);
+        ctx.strokeRoundedRect(tr, rad, 1.0f, border);
+
+        const Color fg = Color::lerp(
+            Color::lerp(p.onSurfaceVariant, p.onSurface, hov * 0.70f),
+            p.primary,
+            on);
+
+        const float cx = tr.centerX();
+        const float cy = tr.centerY();
+        if (state.tilingEnabled) {
+            // Crisp 2-pane tiled layout icon (left master + right stack)
+            const float totalW = 13.0f;
+            const float totalH = 10.0f;
+            const float x0 = cx - totalW * 0.5f;
+            const float y0 = cy - totalH * 0.5f;
+            const Rect leftPane{ x0, y0, 6.0f, totalH };
+            const Rect rightPane{ x0 + 8.0f, y0, 5.0f, totalH };
+            ctx.fillRoundedRect(leftPane, 1.6f, fg);
+            ctx.fillRoundedRect(rightPane, 1.6f, fg.withAlpha(0.88f));
+        } else {
+            // Crisp overlapping-squares icon for floating mode
+            const Rect backSq{ cx - 2.0f, cy - 5.5f, 8.0f, 8.0f };
+            const Rect frontSq{ cx - 6.0f, cy - 2.5f, 8.0f, 8.0f };
+            ctx.strokeRoundedRect(backSq, 1.6f, 1.3f, fg.withAlpha(0.75f));
+            ctx.fillRoundedRect(frontSq, 1.6f, bg);
+            ctx.strokeRoundedRect(frontSq, 1.6f, 1.4f, fg);
         }
     }
 
@@ -771,6 +830,8 @@ void BarModule::updateHoverFromPoint(float x, float y, const AppState& state) {
                 break;
             }
         }
+    } else if (layout_.tilingRect.contains(x, y)) {
+        newZone = HoverZone::Tiling;
     } else if (!layout_.activeWinRect.empty() && layout_.activeWinRect.contains(x, y)) {
         newZone = HoverZone::ActiveWindow;
     } else if (layout_.clockRect.contains(x, y)) {
@@ -799,6 +860,8 @@ void BarModule::updateHoverFromPoint(float x, float y, const AppState& state) {
                         AnimCurve::ExpressiveFastEffects, scale);
         brandRotT_.to(lOpen ? 45.0f : (hoverZone_ == HoverZone::Brand ? 18.0f : 0.0f),
                       AnimCurve::ExpressiveFastSpatial, scale);
+        tilingHoverT_.to(hoverZone_ == HoverZone::Tiling ? 1.0f : 0.0f,
+                         AnimCurve::ExpressiveFastEffects, scale);
         clockHoverT_.to(hoverZone_ == HoverZone::Clock ? 1.0f : 0.0f,
                         AnimCurve::ExpressiveFastEffects, scale);
         trayHoverT_.to(hoverZone_ == HoverZone::TrayChevron ? 1.0f : 0.0f,
@@ -830,6 +893,7 @@ void BarModule::onMouseLeave() {
     brandHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
     brandRotT_.to(lastDrawer_ == DrawerId::Launcher ? 45.0f : 0.0f,
                   AnimCurve::ExpressiveFastSpatial, 1.0f);
+    tilingHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
     clockHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
     trayHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
     statusHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
@@ -858,6 +922,10 @@ bool BarModule::onMouseDown(float x, float y, int button, const AppState& state)
             }
             return true;
         }
+        if (layout_.tilingRect.contains(x, y)) {
+            state.emit(Action::simple(ActionKind::ToggleTiling));
+            return true;
+        }
         if (layout_.clockRect.contains(x, y)) {
             state.emit(Action::toggleDrawer(DrawerId::Dashboard));
             return true;
@@ -879,6 +947,10 @@ bool BarModule::onMouseDown(float x, float y, int button, const AppState& state)
             return true;
         }
     } else if (button == 1) { // Right-click context menu on built-in bar zones
+        if (layout_.tilingRect.contains(x, y)) {
+            state.emit(Action::simple(ActionKind::RetileNow));
+            return true;
+        }
         int zone = -1;
         if (layout_.brandRect.contains(x, y))            zone = 0;
         else if (layout_.clockRect.contains(x, y))       zone = 2;

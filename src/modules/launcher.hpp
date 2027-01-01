@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../common.hpp"
+#include "../core/anim.hpp"
 
 #include <functional>
 #include <string>
@@ -25,6 +26,18 @@ public:
 
     void onOpen(const AppState& state) override;
     void onClose() override;
+    void reopenFromClose(const AppState& state);
+    void resetReveal() noexcept {
+        revealSpring_.snap(0.0f);
+        opacityT_ = opacity_ = 0.0f;
+    }
+
+    bool isVisibleOrAnimating() const noexcept;
+    float revealProgress() const noexcept {
+        float v = revealSpring_.value();
+        return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    }
+    bool hasContextMenuOpen() const noexcept { return ctxMenuOpen_; }
 
     bool onMouseMove(float x, float y, const AppState& state) override;
     void onMouseLeave() override;
@@ -103,9 +116,10 @@ private:
     LocalTween selYT_{};
     LocalTween selAlphaT_{};
 
-    // Drawer entrance/exit
-    LocalTween openT_{};
-    LocalTween alphaT_{};
+    // Drawer entrance/exit (plush spring matching Dock & Dashboard)
+    SpringValue revealSpring_{ 0.0f, 210.0f, 24.5f };
+    float opacityT_ = 0.0f;
+    float opacity_ = 0.0f;
 
     // Caret blink (active ONLY while open & focused)
     float caretTimer_ = 0.0f;

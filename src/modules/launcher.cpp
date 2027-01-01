@@ -209,11 +209,15 @@ bool LauncherModule::LocalTween::step(float dt) noexcept {
 
 LauncherModule::LauncherModule() {
     computeLayout(lay_);
-    openT_.snap(0.0f);
-    alphaT_.snap(0.0f);
+    revealSpring_.snap(0.0f);
+    opacityT_ = opacity_ = 0.0f;
     scrollT_.snap(0.0f);
     selYT_.snap(0.0f);
     selAlphaT_.snap(0.0f);
+}
+
+bool LauncherModule::isVisibleOrAnimating() const noexcept {
+    return isOpen_ || revealSpring_.isActive() || revealSpring_.value() > 0.004f || opacity_ > 0.004f;
 }
 
 Rect LauncherModule::getBounds(const AppState& state) const {
@@ -509,9 +513,29 @@ void LauncherModule::onOpen(const AppState& state) {
     refreshResults(state, true);
 
     const float scale = state.config.animScale;
-    openT_.to(1.0f, AnimCurve::ExpressiveDefaultSpatial, scale);
-    alphaT_.to(1.0f, AnimCurve::ExpressiveFastEffects, scale);
+    revealSpring_.setParams(210.0f, 27.0f);
+    if (scale <= 0.05f) {
+        revealSpring_.snap(1.0f);
+        opacityT_ = opacity_ = 1.0f;
+    } else {
+        revealSpring_.setTarget(1.0f);
+    }
     selAlphaT_.snap(results_.empty() ? 0.0f : 1.0f);
+    state.animTick();
+    state.redraw();
+}
+
+void LauncherModule::reopenFromClose(const AppState& state) {
+    isOpen_ = true;
+    searchFocused_ = true;
+    const float scale = state.config.animScale;
+    revealSpring_.setParams(210.0f, 27.0f);
+    if (scale <= 0.05f) {
+        revealSpring_.snap(1.0f);
+        opacityT_ = opacity_ = 1.0f;
+    } else {
+        revealSpring_.setTarget(1.0f);
+    }
     state.animTick();
     state.redraw();
 }
@@ -524,8 +548,8 @@ void LauncherModule::onClose() {
     ctxTargetIdx_ = -1;
     ctxMenuT_.snap(0.0f);
     caretVisible_ = false;
-    openT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
-    alphaT_.to(0.0f, AnimCurve::ExpressiveFastEffects, 1.0f);
+    revealSpring_.setParams(260.0f, 31.0f);
+    revealSpring_.setTarget(0.0f);
 }
 
 int LauncherModule::findDockIndex(const std::wstring& path, const AppState& state) const {
@@ -638,9 +662,35 @@ bool LauncherModule::update(float dt, const AppState& state) {
         refreshResults(state, false);
     }
 
+    dt = clampf(dt, 0.0005f, 0.05f);
+    const float rawScale = state.config.animScale;
+    const float scale = (rawScale > 0.05f) ? rawScale : 1.0f;
+
     bool animating = false;
-    animating |= openT_.step(dt);
-    animating |= alphaT_.step(dt);
+    if (rawScale <= 0.05f) {
+        revealSpring_.snap(isOpen_ ? 1.0f : 0.0f);
+        opacityT_ = opacity_ = isOpen_ ? 1.0f : 0.0f;
+    } else {
+        const float springDt = dt / clampf(rawScale, 0.25f, 3.0f);
+        animating |= revealSpring_.update(springDt);
+        if (!isOpen_ && !revealSpring_.isActive() && revealSpring_.value() <= 0.004f) {
+            revealSpring_.snap(0.0f);
+        }
+        const float opDur = (isOpen_ ? 0.30f : 0.24f) * scale;
+        const float opStep = dt / std::max(0.05f, opDur);
+        const float opTarget = isOpen_ ? 1.0f : 0.0f;
+        if (std::fabs(opacityT_ - opTarget) > 0.001f) {
+            if (opacityT_ < opTarget) opacityT_ = std::min(opTarget, opacityT_ + opStep);
+            else opacityT_ = std::max(opTarget, opacityT_ - opStep);
+            animating = true;
+        } else {
+            opacityT_ = opTarget;
+        }
+        const float t = clamp01(opacityT_);
+        opacity_ = t * t * (3.0f - 2.0f * t);
+        if (isOpen_ && opacity_ >= 0.995f) opacity_ = 1.0f;
+        else if (!isOpen_ && opacity_ <= 0.005f) opacity_ = 0.0f;
+    }
     animating |= scrollT_.step(dt);
     animating |= selYT_.step(dt);
     animating |= selAlphaT_.step(dt);
@@ -693,31 +743,31 @@ void LauncherModule::drawHighlightedText(RenderCtx& ctx, const std::wstring& tex
 }
 
 void LauncherModule::render(RenderCtx& ctx, const AppState& state) {
-    const float alpha = clamp01(alphaT_.current);
-    const float openVal = openT_.current;
-    const bool drawFallback = (!isOpen_ && state.activeDrawer == DrawerId::Launcher && alpha < 0.01f);
-    const float effAlpha = drawFallback ? 1.0f : alpha;
-    const float effOpen = drawFallback ? 1.0f : openVal;
-
+    if (!isVisibleOrAnimating()) return;
+    const float effAlpha = (opacity_ >= 0.995f) ? 1.0f : clamp01(opacity_);
     if (effAlpha <= 0.005f) return;
 
+    // Plush full-height slide up/down from below the bottom border (zero top-edge clip)
+    const float eased = clampf(revealSpring_.value(), 0.0f, 1.0f);
     const Palette& p = state.palette;
-    const float slideY = (1.0f - effOpen) * 24.0f;
+    const float slideY = (1.0f - eased) * (kHeight + 10.0f);
     const float sx = (ctx.width() > 0.0f) ? (ctx.width() / kWidth) : 1.0f;
 
     ctx.pushOpacity(effAlpha);
-    ctx.pushTranslate(0.0f, slideY);
+    ctx.pushClipRect({ 0.0f, 0.0f, std::max(kWidth, ctx.width()), kHeight });
     if (std::fabs(sx - 1.0f) > 0.005f) {
         ctx.pushScale(sx, 1.0f, 0.0f, 0.0f);
     }
+    ctx.pushTranslate(0.0f, slideY);
 
     // Drawer base surface (bottom edge flush with bottom border, top corners R=drawerCornerRadius)
     const float cornerR = clampf(state.config.drawerCornerRadius, 0.0f, 36.0f);
-    ctx.pushClipRect(lay_.root);
-    fillBottomAttachedDrawer(ctx, lay_.root, cornerR, p.surface.withAlpha(state.config.surfaceAlpha));
+    const Color bg = p.surface.withAlpha(state.config.surfaceAlpha);
+    // Bottom extension prevents any border gap during gentle overshoot
+    ctx.fillRect({ 0.0f, kHeight - cornerR, kWidth, cornerR + 24.0f }, bg);
+    fillBottomAttachedDrawer(ctx, lay_.root, cornerR, bg);
     ctx.strokeRoundedRect({ 0.5f, 0.5f, kWidth - 1.0f, kHeight + cornerR },
                           cornerR, 1.0f, p.outlineVariant.withAlpha(0.18f));
-    ctx.popClipRect();
 
     // ------------------------------------------------------------------------
     // 1. Sleek Recessed Search Pill
@@ -928,10 +978,11 @@ void LauncherModule::render(RenderCtx& ctx, const AppState& state) {
     // ------------------------------------------------------------------------
     renderContextMenu(ctx, state);
 
+    ctx.popTransform();
     if (std::fabs(sx - 1.0f) > 0.005f) {
         ctx.popTransform();
     }
-    ctx.popTransform();
+    ctx.popClipRect();
     ctx.popOpacity();
 }
 

@@ -3,6 +3,7 @@
 #include "common.hpp"
 
 #include <functional>
+#include <guiddef.h>
 #include <memory>
 #include <vector>
 
@@ -40,6 +41,22 @@ public:
 
     int getCount() const;
     int getCurrent() const;
+    // Actual Windows virtual desktop count (not padded by minDisplayedCount).
+    int getRealCount() const;
+
+    GUID getCurrentDesktopId() const;
+    std::vector<GUID> getDesktopIds() const;
+
+    bool getWindowDesktopId(HWND hwnd, GUID& outId) const;
+    // Returns 0-based desktop index for hwnd, or -1 if unknown.
+    int getWindowDesktopIndex(HWND hwnd) const;
+
+    // Move a window (or the currently active non-shell window) to a 0-based desktop index.
+    bool moveWindowToDesktop(HWND hwnd, int index);
+    bool moveActiveWindowToDesktop(int index);
+
+    // True iff DWMWA_CLOAKED has DWM_CLOAKED_SHELL set (cloaked by shell for another desktop).
+    bool isWindowCloakedForDesktop(HWND hwnd) const;
 
     // Switch to 0-based virtual desktop index.
     bool switchTo(int index);

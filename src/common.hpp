@@ -260,6 +260,7 @@ struct HotkeyConfig {
     std::wstring session       = L"Alt+X";
     std::wstring toggleShell   = L"Alt+Shift+S";
     std::wstring exitShell     = L"Alt+Shift+Q";
+    std::wstring toggleTiling  = L"Win+Shift+T";
 };
 
 struct ShellConfig {
@@ -338,6 +339,15 @@ struct ShellConfig {
     int weatherRefreshMinutes           = 30;    // 5..240
     bool diagnosticsLog                 = false;
 
+    // Tiling Window Manager
+    bool tilingEnabled                  = false;
+    int tilingGapPx                     = 4;     // 0..48
+    int tilingOuterGapPx                = 4;     // 0..64
+    float tilingMasterRatio             = 0.56f; // 0.25..0.80
+    std::wstring tilingLayout           = L"master"; // "master" or "dwindle"
+    bool tilingRespectMaximized         = true;
+    bool tilingRestoreOnDisable         = true;
+
     HotkeyConfig hotkeys;
 };
 
@@ -376,6 +386,7 @@ enum class ToastKind {
 enum class OsdKind {
     Volume,
     Brightness,
+    Tiling,
 };
 
 enum class ActionKind {
@@ -398,6 +409,13 @@ enum class ActionKind {
     CreateDesktop,
     FocusBar,
     ToggleAltTabScope,
+
+    // Tiling Window Manager
+    ToggleTiling,
+    SetTiling,                 // boolVal
+    RetileNow,
+    CycleTilingLayout,
+    MoveActiveWindowToDesktop, // intVal = 0-based desktop index
 
     // Audio & brightness
     SetVolume,         // floatVal = 0..1
@@ -701,6 +719,8 @@ struct AppState {
     bool keepAwake             = false;
     bool isDark                = true;
     bool taskbarHidden         = false;
+    bool tilingEnabled         = false;
+    int tiledWindowCount       = 0;
     bool autoStart             = false;
     bool isElevated            = false;
     float seedHue              = 230.0f;
@@ -723,6 +743,7 @@ struct AppState {
     std::vector<NotificationItem> notifications;
     int unreadNotifications    = 0;
     bool isOnDesktop           = false;
+    bool dashboardVisible      = false;
     std::vector<ToastItem> toasts;
     OsdState osd;
 

@@ -141,11 +141,16 @@ bool Tween::update(float dt) noexcept {
 
 bool SpringValue::update(float dt) noexcept {
     if (!active_) return false;
-    float step = std::min(dt, 0.05f);
-    // Semi-implicit Euler sub-stepped for stability at low FPS
-    constexpr int kSubSteps = 2;
-    float h = step / static_cast<float>(kSubSteps);
-    for (int i = 0; i < kSubSteps; ++i) {
+    float step = std::clamp(dt, 0.0f, 0.05f);
+    if (step <= 0.0f) {
+        animMarkActive();
+        return true;
+    }
+    // Adaptive semi-implicit Euler sub-stepping (~<=4ms per step) for stability
+    // across both soft and stiff springs, even during single-frame hitches.
+    int subSteps = std::clamp(static_cast<int>(std::ceil(step / 0.004f)), 2, 16);
+    float h = step / static_cast<float>(subSteps);
+    for (int i = 0; i < subSteps; ++i) {
         float disp = value_ - target_;
         float accel = -stiffness_ * disp - damping_ * velocity_;
         velocity_ += accel * h;

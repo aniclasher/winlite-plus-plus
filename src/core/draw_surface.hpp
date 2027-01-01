@@ -21,6 +21,8 @@ public:
 
     void setFontConfig(const std::wstring& sans, const std::wstring& mono, const std::wstring& icon);
     void clearIconCache();
+    void clearCaches();
+    void commit();
 
     struct Impl;
     Impl* impl() const noexcept { return impl_.get(); }
@@ -49,9 +51,9 @@ public:
     // and returns a ready RenderCtx. Call endDraw() when done.
     RenderCtx* beginDraw(const Color& clearColor = Color::transparent());
 
-    // Ends drawing and presents via DXGI swapchain + commits DirectComposition.
+    // Ends drawing and presents via DXGI swapchain, optionally committing DirectComposition.
     // Returns false if device was lost.
-    bool endDraw(bool waitVSync = false);
+    bool endDraw(bool waitVSync = false, bool autoCommit = true);
 
     int width() const noexcept { return width_; }
     int height() const noexcept { return height_; }

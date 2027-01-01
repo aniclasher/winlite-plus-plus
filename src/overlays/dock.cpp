@@ -125,12 +125,68 @@ struct DockMetrics {
     float pinBtnSize;
 };
 
+inline void hashMix(uint64_t& h, uint64_t v) noexcept {
+    h ^= v;
+    h *= 1099511628211ULL;
+}
+
+inline void hashWStr(uint64_t& h, const std::wstring& s) noexcept {
+    hashMix(h, static_cast<uint64_t>(s.size()));
+    for (wchar_t ch : s) {
+        hashMix(h, static_cast<uint64_t>(ch));
+    }
+}
+
+uint64_t computeDockEntriesSig(const AppState& state) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    hashMix(h, static_cast<uint64_t>(state.dockItems.size()));
+    hashMix(h, static_cast<uint64_t>(state.windows.size()));
+    hashMix(h, reinterpret_cast<uintptr_t>(state.ws.activeHwnd));
+    hashMix(h, static_cast<uint64_t>(state.config.dockMaxPinned));
+    hashMix(h, static_cast<uint64_t>(state.config.dockMaxRunning));
+    hashMix(h, static_cast<uint64_t>(std::lround(state.monitorH)));
+    hashMix(h, static_cast<uint64_t>(std::lround(state.config.dockIconSize * 10.0f)));
+    for (const auto& d : state.dockItems) {
+        hashMix(h, static_cast<uint64_t>(d.running) | (static_cast<uint64_t>(d.active) << 1));
+        hashMix(h, reinterpret_cast<uintptr_t>(d.iconHandle));
+        hashMix(h, reinterpret_cast<uintptr_t>(d.lastHwnd));
+        hashMix(h, static_cast<uint64_t>(d.hwnds.size()));
+        for (HWND hw : d.hwnds) hashMix(h, reinterpret_cast<uintptr_t>(hw));
+        hashWStr(h, d.path);
+        hashWStr(h, d.name);
+        hashWStr(h, d.args);
+    }
+    for (const auto& w : state.windows) {
+        hashMix(h, reinterpret_cast<uintptr_t>(w.hwnd));
+        hashMix(h, static_cast<uint64_t>(w.active) | (static_cast<uint64_t>(w.minimized) << 1));
+        hashMix(h, reinterpret_cast<uintptr_t>(w.iconHandle));
+        hashWStr(h, w.title);
+        hashWStr(h, w.appName);
+        hashWStr(h, w.exePath);
+    }
+    return h;
+}
+
 DockMetrics getDockMetrics(const AppState& state) noexcept {
     const float slot = clampf(state.config.dockIconSize, 28.0f, 56.0f);
     return { slot, slot + 8.0f, slot + 20.0f, clampf(slot - 4.0f, 26.0f, 44.0f) };
 }
 
 } // namespace
+
+const std::vector<DockModule::DisplayEntry>& DockModule::getCachedEntries(const AppState& state,
+                                                                           int& outPinnedCount,
+                                                                           int& outRunningCount) const {
+    const uint64_t sig = computeDockEntriesSig(state);
+    if (!cacheValid_ || sig != cachedSig_) {
+        cachedEntries_ = buildEntries(state, cachedPinnedCount_, cachedRunningCount_);
+        cachedSig_ = sig;
+        cacheValid_ = true;
+    }
+    outPinnedCount = cachedPinnedCount_;
+    outRunningCount = cachedRunningCount_;
+    return cachedEntries_;
+}
 
 std::vector<DockModule::DisplayEntry> DockModule::buildEntries(const AppState& state,
                                                                int& outPinnedCount,
@@ -283,7 +339,7 @@ int DockModule::findEntryIndexByKey(const std::vector<DisplayEntry>& entries, co
 DockModule::DockLayout DockModule::computeLayout(const AppState& state) const {
     const DockMetrics dm = getDockMetrics(state);
     DockLayout L{};
-    L.entries = buildEntries(state, L.pinnedCount, L.runningCount);
+    L.entries = getCachedEntries(state, L.pinnedCount, L.runningCount);
     const int totalSlots = static_cast<int>(L.entries.size());
     const bool hasRunningSection = (L.runningCount > 0);
     const bool hasPinnedAndRunning = (L.pinnedCount > 0 && L.runningCount > 0);
@@ -322,8 +378,9 @@ DockModule::DockLayout DockModule::computeLayout(const AppState& state) const {
     L.totalH = std::max({ L.panelH + kShadowPad * 2.0f, kMinSurfaceH, neededFlyoutH + kShadowPad * 2.0f });
     L.totalH = std::min(L.totalH, std::max(L.panelH + kShadowPad * 2.0f, state.monitorH - 24.0f));
 
-    // Slide offset: 0 when revealed, +(dm.dockW + 10) when hidden
-    float eased = revealTarget_ ? expressiveDefaultSpatial(revealT_) : expressiveFastEffects(revealT_);
+    // Slide offset from velocity-preserving spring (clamped so overshoot stays subtle)
+    const float maxOvershoot = 10.0f / (dm.dockW + 10.0f);
+    const float eased = clampf(revealSpring_.value(), 0.0f, 1.0f + maxOvershoot);
     L.slideX = (1.0f - eased) * (dm.dockW + 10.0f);
 
     float panelX = kTooltipGutter + L.slideX;
@@ -431,6 +488,19 @@ Rect DockModule::getDockPanelRect(const AppState& state) const {
     };
 }
 
+Rect DockModule::getTargetPanelRect(const AppState& state) const {
+    const DockMetrics dm = getDockMetrics(state);
+    DockLayout L = computeLayout(state);
+    float b = effectiveBorder(state);
+    float surfaceY = (state.monitorH - L.totalH) * 0.5f;
+    return {
+        state.monitorW - b - dm.dockW,
+        surfaceY + L.panel.y,
+        dm.dockW,
+        L.panelH
+    };
+}
+
 Rect DockModule::getBounds(const AppState& state) const {
     if (!isVisibleOrAnimating()) return {};
     const DockMetrics dm = getDockMetrics(state);
@@ -446,10 +516,12 @@ Rect DockModule::getBounds(const AppState& state) const {
 }
 
 void DockModule::setRevealTarget(bool show, const AppState& state) {
-    (void)state;
     if (revealTarget_ != show) {
         revealTarget_ = show;
-        if (!show) {
+        if (show) {
+            revealSpring_.setParams(210.0f, 24.5f);
+        } else {
+            revealSpring_.setParams(260.0f, 31.0f);
             hoverSlot_ = -1;
             hoverPinBtn_ = false;
             hoverInsideFlyout_ = false;
@@ -460,16 +532,24 @@ void DockModule::setRevealTarget(bool show, const AppState& state) {
             flyoutHoverClose_ = false;
             flyoutHoverNewBtn_ = false;
         }
+        const float scale = state.config.animScale;
+        if (scale <= 0.05f) {
+            revealSpring_.snap(show ? 1.0f : 0.0f);
+            opacityT_ = opacity_ = show ? 1.0f : 0.0f;
+        } else {
+            revealSpring_.setTarget(show ? 1.0f : 0.0f);
+        }
     }
 }
 
 bool DockModule::isVisibleOrAnimating() const noexcept {
-    return revealTarget_ || revealT_ > 0.004f;
+    return revealTarget_ || revealSpring_.isActive() || revealSpring_.value() > 0.004f || opacity_ > 0.004f;
 }
 
 void DockModule::layout(const AppState& state) {
+    cacheValid_ = false;
     int pinned = 0, running = 0;
-    auto entries = buildEntries(state, pinned, running);
+    const auto& entries = getCachedEntries(state, pinned, running);
     int n = static_cast<int>(entries.size());
     if (static_cast<int>(slotHoverAnims_.size()) != n) {
         slotHoverAnims_.assign(static_cast<size_t>(n), 0.0f);
@@ -491,24 +571,38 @@ void DockModule::layout(const AppState& state) {
 
 bool DockModule::update(float dt, const AppState& state) {
     dt = clampf(dt, 0.0005f, 0.05f);
-    const float scale = (state.config.animScale > 0.05f) ? state.config.animScale : 1.0f;
+    const float rawScale = state.config.animScale;
+    const float scale = (rawScale > 0.05f) ? rawScale : 1.0f;
     bool animating = false;
 
-    // Reveal slide progress
-    float targetR = revealTarget_ ? 1.0f : 0.0f;
-    if (std::fabs(targetR - revealT_) > 0.002f) {
-        float dur = (revealTarget_ ? 0.30f : 0.18f) * scale;
-        float step = dt / std::max(0.05f, dur);
-        if (revealT_ < targetR) revealT_ = std::min(targetR, revealT_ + step);
-        else revealT_ = std::max(targetR, revealT_ - step);
-        animating = true;
+    // Velocity-preserving plush spring slide + continuous smoothstep opacity fade
+    if (rawScale <= 0.05f) {
+        revealSpring_.snap(revealTarget_ ? 1.0f : 0.0f);
+        opacityT_ = opacity_ = revealTarget_ ? 1.0f : 0.0f;
     } else {
-        revealT_ = targetR;
+        const float springDt = dt / clampf(rawScale, 0.25f, 3.0f);
+        animating |= revealSpring_.update(springDt);
+        if (!revealTarget_ && !revealSpring_.isActive() && revealSpring_.value() <= 0.004f) {
+            revealSpring_.snap(0.0f);
+        }
+        const float opDur = (revealTarget_ ? 0.30f : 0.24f) * scale;
+        const float opStep = dt / std::max(0.05f, opDur);
+        const float opTarget = revealTarget_ ? 1.0f : 0.0f;
+        if (std::fabs(opacityT_ - opTarget) > 0.001f) {
+            if (opacityT_ < opTarget) opacityT_ = std::min(opTarget, opacityT_ + opStep);
+            else opacityT_ = std::max(opTarget, opacityT_ - opStep);
+            animating = true;
+        } else {
+            opacityT_ = opTarget;
+        }
+        const float t = clamp01(opacityT_);
+        opacity_ = t * t * (3.0f - 2.0f * t);
+        if (revealTarget_ && opacity_ >= 0.995f) opacity_ = 1.0f;
+        else if (!revealTarget_ && opacity_ <= 0.005f) opacity_ = 0.0f;
     }
-    slideAnim_ = revealTarget_ ? expressiveDefaultSpatial(revealT_) : expressiveFastEffects(revealT_);
 
     int pinned = 0, running = 0;
-    auto entries = buildEntries(state, pinned, running);
+    const auto& entries = getCachedEntries(state, pinned, running);
     int n = static_cast<int>(entries.size());
     if (static_cast<int>(slotHoverAnims_.size()) != n) {
         slotHoverAnims_.assign(static_cast<size_t>(n), 0.0f);
@@ -747,7 +841,8 @@ void DockModule::render(RenderCtx& ctx, const AppState& state) {
     const DockLayout L = computeLayout(state);
     const Palette& p = state.palette;
     const float R = clampf(state.config.drawerCornerRadius, 0.0f, 36.0f);
-    const float alpha = clamp01(revealT_ * 1.15f);
+    const float alpha = (opacity_ >= 0.995f) ? 1.0f : clamp01(opacity_);
+    if (alpha <= 0.005f) return;
     const int totalSlots = static_cast<int>(L.entries.size());
 
     ctx.pushOpacity(alpha);

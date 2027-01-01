@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../common.hpp"
+#include "../core/anim.hpp"
 
 namespace winlite {
 
@@ -22,7 +23,22 @@ public:
     bool onKeyDown(UINT vk, bool ctrl, bool shift, bool alt, const AppState& state) override;
 
     Rect getBounds(const AppState& state) const override;
-    bool wantsFocus() const override { return true; }
+    bool wantsFocus() const override { return false; }
+
+    // Dock-matching auto-show / auto-hide control API for main.cpp
+    void setRevealTarget(bool show, const AppState& state);
+    bool isVisibleOrAnimating() const noexcept;
+    bool isRevealing() const noexcept { return revealTarget_; }
+    float revealProgress() const noexcept {
+        float v = revealSpring_.value();
+        return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    }
+    bool isHoveringPanel() const noexcept { return pointerInside_; }
+
+    // Exact screen-space rectangle of the visible dashboard panel (excludes transparent overshoot pad)
+    Rect getPanelRect(const AppState& state) const;
+    // Nominal screen-space rectangle when fully revealed (valid even while hidden)
+    static Rect getNominalBounds(const AppState& state);
 
     // Optional override hook (defaults to state.sys.uptimeSeconds)
     void setSystemUptime(uint64_t uptimeSeconds) noexcept {
@@ -34,6 +50,7 @@ public:
 private:
     static constexpr float kWidth = 740.0f;
     static constexpr float kHeight = 278.0f;
+    static constexpr float kOvershootPad = 14.0f;
     static constexpr float kCornerR = 22.0f;
 
     struct LocalTween {
@@ -78,6 +95,7 @@ private:
     };
 
     void computeLayout(DashLayout& out) const;
+    float currentSlideY() const noexcept;
     void refreshDateTimeCache();
     void renderHeader(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
     void renderMediaCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
@@ -93,9 +111,12 @@ private:
     bool isOpen_ = false;
     bool initialized_ = false;
 
-    // Entrance/exit animation
-    LocalTween openT_{};
-    LocalTween alphaT_{};
+    // Dock-matching velocity-preserving plush spring reveal animation
+    bool revealTarget_ = false;
+    SpringValue revealSpring_{ 0.0f, 210.0f, 24.5f }; // plush glide-in / damped glide-out
+    float opacityT_ = 0.0f;      // linear progress 0..1 for continuous reversal
+    float opacity_ = 0.0f;       // smoothstep(opacityT_), hits exact 1.0f for zero-layer fast path
+    bool pointerInside_ = false;
 
     // Smoothed system gauge values (0..100)
     float cpuAnim_ = 0.0f;

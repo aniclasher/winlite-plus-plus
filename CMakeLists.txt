@@ -84,6 +84,7 @@ add_executable(winlite-pp WIN32
     # Windows platform services [worker: win-services]
     src/platform/audio.cpp
     src/platform/workspaces.cpp
+    src/platform/wm.cpp
     src/platform/sysinfo.cpp
     src/platform/apps.cpp
     src/platform/power.cpp

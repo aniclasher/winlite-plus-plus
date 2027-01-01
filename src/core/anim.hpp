@@ -79,6 +79,7 @@ public:
 
     float value() const noexcept { return value_; }
     float target() const noexcept { return target_; }
+    float velocity() const noexcept { return velocity_; }
     bool isActive() const noexcept { return active_; }
 
 private:
