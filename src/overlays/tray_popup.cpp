@@ -170,6 +170,9 @@ bool TrayPopupModule::update(float dt, const AppState& state) {
     if (tileHoverAnims_.size() != state.trayIcons.size()) {
         tileHoverAnims_.assign(state.trayIcons.size(), 0.0f);
     }
+    if (hoverIdx_ >= static_cast<int>(state.trayIcons.size())) {
+        hoverIdx_ = -1;
+    }
     for (size_t i = 0; i < state.trayIcons.size(); ++i) {
         float hTarget = (hoverIdx_ == static_cast<int>(i)) ? 1.0f : 0.0f;
         animating |= stepToward(tileHoverAnims_[i], hTarget, dt, spFast, 0.004f);
