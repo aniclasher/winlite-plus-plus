@@ -20,8 +20,12 @@ public:
     TrayService& operator=(const TrayService&) = delete;
 
     // Enumerates visible tray icons from both main notification area and overflow popup.
-    // Returned HICON handles are owned/cached by TrayService until shutdown().
+    // Returned HICON handles are owned/cached by TrayService until replaced or shutdown().
     std::vector<TrayIconItem> enumerate();
+
+    // True if the most recent enumerate() observed a changed icon bitmap, tooltip,
+    // callback message, overflow state, or icon set.
+    bool lastEnumerateChanged() const noexcept;
 
     // Dispatches left (0), right (1), or double (2) click to a tray icon owner window
     // so apps display their REAL native popup/context menus at screenPt.
