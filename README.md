@@ -1,23 +1,24 @@
 # WinLite++
 
-A lightweight, native **C++20** desktop shell for **Windows 10/11** built with **Win32, Direct2D, DirectWrite, DirectComposition, WIC, and CoreAudio**. Runs alongside Explorer without modifying system files — sleeps at **0% CPU** when idle and animates smoothly at your monitor's refresh rate (100Hz+).
+A lightweight, native **C++20** desktop shell for **Windows 10/11** built with **Win32, Direct2D, DirectWrite, DirectComposition, WIC, and CoreAudio**. Runs alongside Explorer without modifying system files — sleeps at **0% CPU** when idle, animates smoothly at your monitor's refresh rate (100Hz+), and does **not** connect to the internet by default (**100% offline out of the box**).
 
 ## Download & Install
 
-1. Download **`WinLitePP-Setup-1.1.2.exe`** (and optional `.sha256` checksum) from [GitHub Releases](https://github.com/aniclasher/winlite-plus-plus/releases/latest).
+1. Download **`WinLitePP-Setup-1.2.0.exe`** (and optional `.sha256` checksum) from [GitHub Releases](https://github.com/aniclasher/winlite-plus-plus/releases/latest).
 2. Double-click the setup file and follow the wizard — **no admin rights or scripts required**.
 
 - **Default install location**: `%LOCALAPPDATA%\Programs\WinLitePP`
 - **Included files**: `winlite-pp.exe`, `winlite-pp-hook.dll`, `README.md`, `Uninstall.exe`
 - **Start on sign-in**: Enabled by default in setup (sets instant zero-delay startup). Toggle it **ON/OFF anytime** right inside **Control Center → Autostart** or by typing `>startup` in the Launcher.
-- **Silent install**: `WinLitePP-Setup-1.1.2.exe /S` (optional custom directory: `/D=C:\Custom\Path`)
+- **Silent install**: `WinLitePP-Setup-1.2.0.exe /S` (optional custom directory: `/D=C:\Custom\Path`)
 - **Uninstall**: Via Windows **Settings → Apps → WinLite++** or `Uninstall.exe` (`/S` for silent). User configuration in `%USERPROFILE%\.config\winlite-pp` is preserved by default (and never deleted in silent mode).
 
 ## Highlights
 
 - **Signature framed geometry**: Continuous rounded screen frame border with inverted concave-corner fillets flowing into every attached drawer.
 - **Material 3 Expressive dynamic theming**: Clean Dark/Light palettes plus automatic live wallpaper seed extraction (hot-reloads on wallpaper change).
-- **Zero-delay startup**: Loads settings and suppresses the Windows taskbar immediately at process start; frame and left bar paint on frame 1 while wallpaper extraction, Start Menu `.lnk` indexing, media, and weather run asynchronously off the UI thread.
+- **Offline by default**: Zero telemetry, analytics, or auto-updaters — WinLite++ does **not** connect to the internet by default. Optional weather fetching is disabled out of the box and can be opted into via `shell.json`.
+- **Zero-delay startup**: Loads settings and suppresses the Windows taskbar immediately at process start; frame and left bar paint on frame 1 while wallpaper extraction, Start Menu `.lnk` indexing, and media run asynchronously off the UI thread (optional weather runs only when enabled).
 - **Optional Native Tiling Window Manager**: Built-in WinEvent + DWM-inset-aware tiling (`MasterStack` and `Dwindle`) with `4px` default gaps, clickable Bar toggle pill, `Win+Shift+T` hotkey, `>tile`/`>float`/`>retile`/`>move1..3` launcher commands, atomic `DeferWindowPos` commits, AppBar work-area protection, and sticky fullscreen preservation across virtual desktop switches.
 - **Smooth edge auto-hide & spring animations**: Dock, top Dashboard, and bottom-edge Start Menu / Launcher all share velocity-preserving spring glide/fade animations, batched DirectComposition commits, discrete HRGN updates, and 0% idle CPU.
 - **Native & minimal**: Compact static executable (`winlite-pp.exe`) plus a tiny crash-safe Explorer taskbar hook DLL (`winlite-pp-hook.dll`) — no Electron/CEF/WPF/.NET overhead, no per-frame full-screen blurs.
@@ -25,7 +26,7 @@ A lightweight, native **C++20** desktop shell for **Windows 10/11** built with *
 - **Modules**:
   - **Left Bar** (`46px`): Launcher button, virtual desktop workspace pills (scroll to switch), tiling/floating toggle pill (left-click toggle, right-click retile), active window icon & rotated title, stacked clock, status pill (network, volume/mute, battery if present), power button.
   - **Right-Edge Dock**: Pinned + running apps grouped Windows-taskbar style (multiple window indicators, window count badge, hover/click flyout to see, switch, or close individual windows, plus PE-first icon extraction so portable apps always show their real icon).
-  - **Dashboard** (top-center, auto-hide matching Dock): Greeting & date, uptime, SMTC media card with animated equalizer & click-to-seek, cached weather card, mini calendar grid, CPU/RAM/Disk (and Battery) arc gauges.
+  - **Dashboard** (top-center, auto-hide matching Dock): Greeting & date, uptime, SMTC media card with animated equalizer & click-to-seek, local **Device Status** card (network state, audio/shell mode status; replaced by a cached weather card when `showWeather` is enabled), mini calendar grid, CPU/RAM/Disk (and Battery) arc gauges.
   - **Launcher** (bottom-center, auto-hides when opened via bottom edge): Fuzzy Start Menu app search (including **Windows Settings** and common settings pages via `ms-settings:`) with recency boost & match highlights, `>` built-in commands (`>dark`, `>light`, `>wall`, `>lock`, `>sleep`, `>signout`, `>restart`, `>shutdown`, `>taskbar`, `>border`, `>tile`, `>float`, `>retile`, `>move1..3`, `>elevate`, `>startup`, `>settings`, `>weather`, `>exit`), and `=` math evaluator.
   - **Control Center** (bottom-right): User/uptime header with elevation badge, 2×4 quick-toggle pills, interactive volume & brightness sliders, live **Autostart** toggle strip, and theme/wallpaper footer.
   - **Session Menu** (right-center): **Shutdown** (top), Restart, Sign Out, Sleep, Lock with two-click confirmation for destructive actions.
@@ -62,7 +63,9 @@ Settings are stored in:
 %USERPROFILE%\.config\winlite-pp\shell.json
 ```
 
-Recency data (`recency.json`), dock pins (`dock.json`), and cached weather (`weather.json`) live in the same folder. Existing `shell.json` files remain backwards-compatible; missing fields fall back to defaults (note: `hideTaskbar` defaults to `true` — set `"hideTaskbar": false` to keep the Windows taskbar visible).
+Recency data (`recency.json`) and dock pins (`dock.json`) live in the same folder (and cached weather data `weather.json` when weather is enabled). Existing `shell.json` files remain backwards-compatible; missing fields fall back to defaults (note: `hideTaskbar` defaults to `true` — set `"hideTaskbar": false` to keep the Windows taskbar visible).
+
+> **Privacy & Offline Default**: WinLite++ does **not** connect to the internet by default (`"showWeather": false`). When weather is disabled, the dashboard shows the local **Device Status** card instead. To opt in to weather, set `"showWeather": true` in `%USERPROFILE%\.config\winlite-pp\shell.json`. When `showWeather` is enabled with an empty `weatherCity`, `wttr.in` performs IP-based geolocation to determine the location, and weather data is cached locally at `%USERPROFILE%\.config\winlite-pp\weather.json`.
 
 | Group | Options (default) |
 |---|---|
@@ -70,7 +73,7 @@ Recency data (`recency.json`), dock pins (`dock.json`), and cached weather (`wea
 | **Bar & Clock** | `barWidth` (`46`), `clock24Hour` (`false`), `showClockSeconds` (`false`), `showActiveWindowTitle` (`true`), `showActiveWindowIcon` (`true`), `showWorkspaceNumbers` (`true`), `showStatusPill` (`true`), `showPowerButton` (`true`) |
 | **Dock** | `dockEnabled` (`true`), `dockAutoHide` (`true`), `dockIconSize` (`38`), `dockMaxPinned` (`9`), `dockMaxRunning` (`6`), `dockShowTooltips` (`true`), `dockShowWindowCount` (`true`), `dockRevealDelayMs` (`0`), `dockHideDelayMs` (`280`), `dockEdgeTriggerWidth` (`3`) |
 | **Launcher & Session** | `launcherMaxResults` (`12`), `launcherShowMath` (`true`), `launcherShowCommands` (`true`), `sessionConfirmTimeoutSec` (`3.0`) |
-| **Feedback & Weather** | `osdEnabled` (`true`), `osdDurationMs` (`1600`), `toastsEnabled` (`true`), `maxToasts` (`4`), `toastDurationMs` (`3500`), `showMedia` (`true`), `showWeather` (`true`), `weatherCity` (`""`), `weatherUnit` (`"C"`), `weatherRefreshMinutes` (`30`) |
+| **Feedback & Weather** | `osdEnabled` (`true`), `osdDurationMs` (`1600`), `toastsEnabled` (`true`), `maxToasts` (`4`), `toastDurationMs` (`3500`), `showMedia` (`true`), `showWeather` (`false`), `weatherCity` (`""`), `weatherUnit` (`"C"`), `weatherRefreshMinutes` (`30`) |
 | **Behavior & Taskbar** | `hideTaskbar` (`true`), `keepTaskbarHiddenInFullscreen` (`true`), `enableTaskbarHookDll` (`true`), `autoHideFullscreen` (`true`), `fullscreenDetectionTolerancePx` (`2`), `edgeTriggers` (`true`), `edgeTriggerDelayMs` (`80`), `altTabShowAllDesktops` (`true`), `diagnosticsLog` (`false`), `hotkeys` |
 | **Tiling WM** | `tilingEnabled` (`false`), `tilingGapPx` (`4`), `tilingOuterGapPx` (`4`), `tilingMasterRatio` (`0.56`), `tilingLayout` (`"master"` or `"dwindle"`), `tilingRespectMaximized` (`true`), `tilingRestoreOnDisable` (`true`), `hotkeys.toggleTiling` (`"Win+Shift+T"`) |
 
@@ -98,4 +101,4 @@ cmake --build build
 
 Output: `build\winlite-pp.exe` and `build\winlite-pp-hook.dll`
 
-To package the NSIS setup executable locally, run `installer\build-installer.ps1 -Version 1.1.2`.
+To package the NSIS setup executable locally, run `installer\build-installer.ps1 -Version 1.2.0`.

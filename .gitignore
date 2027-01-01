@@ -30,6 +30,13 @@ compile_commands.json
 *.bak
 *.swp
 *.orig
+*.old
+
+# Local user config and cache files
+shell.json
+dock.json
+recency.json
+weather.json
 
 # IDE and editor files
 .vs/

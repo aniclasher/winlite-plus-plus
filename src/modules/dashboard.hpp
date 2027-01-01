@@ -78,7 +78,7 @@ private:
         PlayPause,
         Next,
         ProgressBar,
-        WeatherCard,
+        WeatherCard, // Bottom-left slot: Weather card (opt-in) or Device Status card (default)
     };
 
     struct DashLayout {
@@ -100,6 +100,7 @@ private:
     void renderHeader(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
     void renderMediaCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
     void renderWeatherCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
+    void renderDeviceStatusCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
     void renderCalendarCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
     void renderGaugesCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay);
     void drawRingGauge(RenderCtx& ctx, float cx, float cy, float radius, float strokeW,

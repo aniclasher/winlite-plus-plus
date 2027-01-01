@@ -340,7 +340,7 @@ WeatherIconKind mapWwoCode(int code) {
     }
 }
 
-bool parseWttrJson(const std::string& json, WeatherInfo& out) {
+bool parseWttrJson(const std::string& json, WeatherInfo& out, int* outCode = nullptr) {
     size_t curPos = json.find("\"current_condition\"");
     if (curPos == std::string::npos) return false;
 
@@ -353,6 +353,7 @@ bool parseWttrJson(const std::string& json, WeatherInfo& out) {
     out.windKmh = parseFloatOr(extractJsonStringAfter(json, "windspeedKmph", curPos));
 
     int code = parseIntOr(extractJsonStringAfter(json, "weatherCode", curPos), 113);
+    if (outCode) *outCode = code;
     out.iconKind = mapWwoCode(code);
 
     size_t descPos = json.find("\"weatherDesc\"", curPos);
@@ -432,7 +433,31 @@ std::string httpGetHttps(const std::wstring& host, const std::wstring& path) {
     return body;
 }
 
-void saveWeatherCache(const WeatherInfo& info, const std::string& rawJson) {
+std::string escapeJsonStr(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out.push_back(' ');
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+void saveWeatherCache(const WeatherInfo& info, int weatherCode) {
     std::wstring path = getWeatherCachePath();
     if (path.empty()) return;
     std::error_code ec;
@@ -441,9 +466,20 @@ void saveWeatherCache(const WeatherInfo& info, const std::string& rawJson) {
 
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) return;
-    // Save raw wttr json so we can re-parse cleanly on restart; mtime tracks 30-min TTL.
-    f << rawJson;
-    (void)info;
+    // Persist only the minimal fields needed by parseWttrJson (omit raw IP/request/lat/lon metadata).
+    // File mtime tracks the 30-min TTL.
+    f << "{\n"
+      << "  \"current_condition\": [{\n"
+      << "    \"temp_C\": \"" << info.tempC << "\",\n"
+      << "    \"FeelsLikeC\": \"" << info.feelsLikeC << "\",\n"
+      << "    \"humidity\": \"" << info.humidity << "\",\n"
+      << "    \"windspeedKmph\": \"" << info.windKmh << "\",\n"
+      << "    \"weatherCode\": \"" << weatherCode << "\",\n"
+      << "    \"weatherDesc\": [{ \"value\": \"" << escapeJsonStr(wideToUtf8(info.condition)) << "\" }]\n"
+      << "  }],\n"
+      << "  \"nearest_area\": [{ \"areaName\": [{ \"value\": \"" << escapeJsonStr(wideToUtf8(info.city)) << "\" }] }],\n"
+      << "  \"weather\": [{ \"maxtempC\": \"" << info.highC << "\", \"mintempC\": \"" << info.lowC << "\" }]\n"
+      << "}\n";
 }
 
 bool loadWeatherCache(WeatherInfo& out, bool& isFresh) {
@@ -731,6 +767,7 @@ bool MediaService::seek(double seconds) {
 // ============================================================================
 
 struct WeatherService::Impl {
+    std::mutex lifeMutex;
     mutable std::mutex mutex;
     WeatherInfo info;
     std::wstring city;
@@ -743,6 +780,8 @@ struct WeatherService::Impl {
     std::condition_variable cv;
 
     void fetchOnce() {
+        if (!running.load(std::memory_order_acquire)) return;
+
         std::wstring cityCopy;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -758,14 +797,19 @@ struct WeatherService::Impl {
 
         std::string json = httpGetHttps(L"wttr.in", path);
         WeatherInfo fresh;
+        int weatherCode = 113;
         bool ok = false;
         if (!json.empty()) {
-            ok = parseWttrJson(json, fresh);
+            ok = parseWttrJson(json, fresh, &weatherCode);
             if (ok) {
                 if (!cityCopy.empty() && fresh.city.empty()) fresh.city = cityCopy;
-                saveWeatherCache(fresh, json);
+                if (running.load(std::memory_order_acquire)) {
+                    saveWeatherCache(fresh, weatherCode);
+                }
             }
         }
+
+        if (!running.load(std::memory_order_acquire)) return;
 
         WeatherInfo snap;
         ChangeCallback cbCopy;
@@ -785,9 +829,12 @@ struct WeatherService::Impl {
     }
 
     void workerLoop() {
+        if (!running.load(std::memory_order_acquire)) return;
+
         WeatherInfo cached;
         bool isFresh = false;
         if (loadWeatherCache(cached, isFresh)) {
+            if (!running.load(std::memory_order_acquire)) return;
             ChangeCallback cbCopy;
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -797,19 +844,31 @@ struct WeatherService::Impl {
             if (cbCopy) cbCopy(cached);
         }
 
-        if (!isFresh || forceFetch.exchange(false, std::memory_order_acq_rel)) {
+        bool doInitialFetch = false;
+        {
+            std::lock_guard<std::mutex> lock(cvMutex);
+            const bool forced = forceFetch.exchange(false, std::memory_order_acq_rel);
+            doInitialFetch = running.load(std::memory_order_acquire) && (!isFresh || forced);
+        }
+        if (doInitialFetch) {
             fetchOnce();
         }
 
         while (running.load(std::memory_order_acquire)) {
-            std::unique_lock<std::mutex> lock(cvMutex);
-            cv.wait_for(lock, std::chrono::minutes(30), [this] {
-                return !running.load(std::memory_order_acquire) ||
-                       forceFetch.load(std::memory_order_acquire);
-            });
-            if (!running.load(std::memory_order_acquire)) break;
-            forceFetch.store(false, std::memory_order_release);
-            fetchOnce();
+            bool shouldFetch = false;
+            {
+                std::unique_lock<std::mutex> lock(cvMutex);
+                cv.wait_for(lock, std::chrono::minutes(30), [this] {
+                    return !running.load(std::memory_order_acquire) ||
+                           forceFetch.load(std::memory_order_acquire);
+                });
+                if (!running.load(std::memory_order_acquire)) break;
+                forceFetch.store(false, std::memory_order_release);
+                shouldFetch = true;
+            }
+            if (shouldFetch) {
+                fetchOnce();
+            }
         }
     }
 };
@@ -821,27 +880,60 @@ WeatherService::~WeatherService() {
 }
 
 void WeatherService::start(const std::wstring& city, ChangeCallback onChange) {
-    stop();
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lifeLock(impl_->lifeMutex);
+    if (impl_->running.load(std::memory_order_acquire)) {
+        bool cityChanged = false;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            cityChanged = (impl_->city != city);
+            impl_->city = city;
+            impl_->onChange = std::move(onChange);
+        }
+        if (cityChanged) {
+            {
+                std::lock_guard<std::mutex> lock(impl_->cvMutex);
+                impl_->forceFetch.store(true, std::memory_order_release);
+            }
+            impl_->cv.notify_all();
+        }
+        return;
+    }
+
+    if (impl_->worker.joinable()) {
+        impl_->worker.join();
+    }
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->city = city;
         impl_->onChange = std::move(onChange);
     }
-    impl_->running.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(impl_->cvMutex);
+        impl_->forceFetch.store(false, std::memory_order_release);
+        impl_->running.store(true, std::memory_order_release);
+    }
     impl_->worker = std::thread([this] { impl_->workerLoop(); });
 }
 
 void WeatherService::stop() {
     if (!impl_) return;
-    if (impl_->running.exchange(false, std::memory_order_acq_rel)) {
-        impl_->cv.notify_all();
-        if (impl_->worker.joinable()) {
-            impl_->worker.join();
-        }
+    std::lock_guard<std::mutex> lifeLock(impl_->lifeMutex);
+    {
+        std::lock_guard<std::mutex> lock(impl_->cvMutex);
+        impl_->running.store(false, std::memory_order_release);
+        impl_->forceFetch.store(false, std::memory_order_release);
     }
+    impl_->cv.notify_all();
+    if (impl_->worker.joinable()) {
+        impl_->worker.join();
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->info = WeatherInfo{};
 }
 
 void WeatherService::setCity(const std::wstring& city) {
+    if (!impl_) return;
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -854,8 +946,18 @@ void WeatherService::setCity(const std::wstring& city) {
 }
 
 void WeatherService::refreshNow() {
-    impl_->forceFetch.store(true, std::memory_order_release);
-    impl_->cv.notify_all();
+    if (!impl_) return;
+    bool shouldNotify = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->cvMutex);
+        if (impl_->running.load(std::memory_order_acquire)) {
+            impl_->forceFetch.store(true, std::memory_order_release);
+            shouldNotify = true;
+        }
+    }
+    if (shouldNotify) {
+        impl_->cv.notify_all();
+    }
 }
 
 WeatherInfo WeatherService::getInfo() const {

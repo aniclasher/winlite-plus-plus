@@ -286,12 +286,12 @@ struct ShellConfig {
     bool dockWinHotkeys            = true;
     int toastDurationMs            = 2200;
     bool altHotkeys                = false;
-    bool showWeather               = true;
+    bool showWeather               = false;
     bool showMedia                 = true;
     bool showClockSeconds          = false;
     int maxWorkspaces              = 5;
     float fallbackSeedHue          = 230.0f; // Cool slate-violet fallback
-    std::wstring weatherCity       = L"";    // Empty = auto IP location
+    std::wstring weatherCity       = L"";    // Empty = IP-based geolocation via wttr.in when showWeather is enabled
     std::wstring fontSans          = L"Inter";
     std::wstring fontMono          = L"Consolas";
     std::wstring fontIcon          = L"Segoe MDL2 Assets";

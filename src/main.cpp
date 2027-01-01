@@ -2096,8 +2096,27 @@ void dispatchAction(ShellApp& app, const Action& a) {
             break;
         }
 
-        case ActionKind::ReloadConfig:
+        case ActionKind::ReloadConfig: {
+            const bool prevShowWeather = app.state.config.showWeather;
+            const std::wstring prevWeatherCity = app.state.config.weatherCity;
             loadConfig(app.state.config);
+            if (app.state.config.showWeather) {
+                if (!prevShowWeather) {
+                    app.weather.start(app.state.config.weatherCity, [&app](const WeatherInfo&) {
+                        if (app.msgHwnd) PostMessageW(app.msgHwnd, WM_APP_WEATHER, 0, 0);
+                    });
+                    app.lastWeatherRefreshMs = nowMs();
+                    app.state.weather = app.weather.getInfo();
+                } else if (app.state.config.weatherCity != prevWeatherCity) {
+                    app.weather.setCity(app.state.config.weatherCity);
+                    app.lastWeatherRefreshMs = nowMs();
+                }
+            } else if (prevShowWeather) {
+                app.weather.stop();
+                app.lastWeatherRefreshMs = 0;
+                app.state.weather = WeatherInfo{};
+            }
+            if (app.dashboard.isVisibleOrAnimating()) app.dirtyDash = true;
             app.state.autoStart = PowerService::isAutoStartEnabled();
             app.gfx.setFontConfig(app.state.config.fontSans, app.state.config.fontMono, app.state.config.fontIcon);
             app.power.setHookDllEnabled(app.state.config.enableTaskbarHookDll);
@@ -2113,6 +2132,7 @@ void dispatchAction(ShellApp& app, const Action& a) {
             resizeStaticSurfaces(app);
             triggerAsyncWallpaperExtract(app, true);
             break;
+        }
 
         case ActionKind::SwitchWorkspace:
             switchDesktopSafe(app, a.intVal);
@@ -2547,6 +2567,12 @@ void dispatchAction(ShellApp& app, const Action& a) {
             break;
 
         case ActionKind::RefreshWeather:
+            if (!app.state.config.showWeather) {
+                pushToastInternal(app, L"Weather Disabled",
+                                  L"Enable \"showWeather\": true in shell.json to fetch weather.",
+                                  ToastKind::Info, 2800);
+                break;
+            }
             app.weather.refreshNow();
             app.state.weather = app.weather.getInfo();
             if (app.dashboard.isVisibleOrAnimating()) app.dirtyDash = true;
@@ -3967,6 +3993,7 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_APP_WEATHER:
+            if (!app.state.config.showWeather) return 0;
             app.state.weather = app.weather.getInfo();
             if (app.dashboard.isVisibleOrAnimating()) {
                 app.dirtyDash = true;

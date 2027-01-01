@@ -288,7 +288,7 @@ void DashboardModule::computeLayout(DashLayout& out) const {
     const float contentH = kHeight - contentY - 16.0f; // 208
     const float gap = 12.0f;
 
-    // Left column (248px): Media (114px) + Weather (82px)
+    // Left column (248px): Media (114px) + Weather / Device Status (82px)
     const float colLeftW = 248.0f;
     const float mediaH = 114.0f;
     out.mediaCard = { padX, contentY, colLeftW, mediaH };
@@ -434,15 +434,23 @@ bool DashboardModule::update(float dt, const AppState& state) {
             animating |= smoothApproach(batAnim_, clampf(state.sys.batteryPercent, 0.0f, 100.0f), dt, 6.0f);
         }
 
-        if (state.weather.loading) {
-            refreshSpinDeg_ = std::fmod(refreshSpinDeg_ + dt * 360.0f, 360.0f);
-            animating = true;
-        } else if (refreshSpinDeg_ > 0.5f) {
-            refreshSpinDeg_ += dt * 420.0f;
-            if (refreshSpinDeg_ >= 360.0f) {
-                refreshSpinDeg_ = 0.0f;
-            } else {
+        if (state.config.showWeather) {
+            if (state.weather.loading) {
+                refreshSpinDeg_ = std::fmod(refreshSpinDeg_ + dt * 360.0f, 360.0f);
                 animating = true;
+            } else if (refreshSpinDeg_ > 0.5f) {
+                refreshSpinDeg_ += dt * 420.0f;
+                if (refreshSpinDeg_ >= 360.0f) {
+                    refreshSpinDeg_ = 0.0f;
+                } else {
+                    animating = true;
+                }
+            }
+        } else {
+            refreshSpinDeg_ = 0.0f;
+            if (hover_ == HoverTarget::Refresh) hover_ = HoverTarget::None;
+            if (refreshHoverT_.target != 0.0f) {
+                refreshHoverT_.to(0.0f, AnimCurve::ExpressiveFastEffects, scale);
             }
         }
 
@@ -485,7 +493,11 @@ void DashboardModule::render(RenderCtx& ctx, const AppState& state) {
 
     renderHeader(ctx, state, lay_);
     renderMediaCard(ctx, state, lay_);
-    renderWeatherCard(ctx, state, lay_);
+    if (state.config.showWeather) {
+        renderWeatherCard(ctx, state, lay_);
+    } else {
+        renderDeviceStatusCard(ctx, state, lay_);
+    }
     renderCalendarCard(ctx, state, lay_);
     renderGaugesCard(ctx, state, lay_);
 
@@ -511,29 +523,33 @@ void DashboardModule::renderHeader(RenderCtx& ctx, const AppState& state, const 
                  HAlign::Left, VAlign::Center, FontFamily::Sans, true, false);
 
     // Uptime badge
+    const bool showWeather = state.config.showWeather;
     const uint64_t upSec = hasUptimeOverride_ ? uptimeOverrideSec_ : state.sys.uptimeSeconds;
     if (upSec > 0) {
         const std::wstring upStr = formatUptime(upSec);
         const Vec2 sz = ctx.measureText(upStr, 11.0f, FontWeight::Medium, FontFamily::Mono);
         const float pillW = std::max(64.0f, sz.x + 18.0f);
-        const Rect upR{ lay.refreshBtn.left() - 10.0f - pillW, lay.refreshBtn.y + 3.0f, pillW, 22.0f };
+        const float pillRight = showWeather ? (lay.refreshBtn.left() - 10.0f) : lay.refreshBtn.right();
+        const Rect upR{ pillRight - pillW, lay.refreshBtn.y + 3.0f, pillW, 22.0f };
         ctx.fillRoundedRect(upR, 11.0f, p.surfaceContainer.withAlpha(0.95f));
         ctx.strokeRoundedRect(upR, 11.0f, 1.0f, p.outlineVariant.withAlpha(0.18f));
         ctx.drawText(upStr, upR, 10.5f, FontWeight::Medium, p.onSurfaceVariant,
                      HAlign::Center, VAlign::Center, FontFamily::Mono, false, true);
     }
 
-    // Weather refresh button
-    const Rect& rb = lay.refreshBtn;
-    const float hov = clamp01(refreshHoverT_.current);
-    const Color rBg = Color::lerp(p.surfaceContainer, p.surfaceContainerHigh, hov);
-    ctx.fillRoundedRect(rb, 14.0f, rBg);
-    ctx.strokeRoundedRect(rb, 14.0f, 1.0f, p.outlineVariant.withAlpha(0.18f + 0.25f * hov));
+    // Weather refresh button (only shown when opt-in weather is enabled)
+    if (showWeather) {
+        const Rect& rb = lay.refreshBtn;
+        const float hov = clamp01(refreshHoverT_.current);
+        const Color rBg = Color::lerp(p.surfaceContainer, p.surfaceContainerHigh, hov);
+        ctx.fillRoundedRect(rb, 14.0f, rBg);
+        ctx.strokeRoundedRect(rb, 14.0f, 1.0f, p.outlineVariant.withAlpha(0.18f + 0.25f * hov));
 
-    const Color rIcon = Color::lerp(p.onSurfaceVariant, p.primary, state.weather.loading ? 1.0f : hov);
-    ctx.pushRotate(refreshSpinDeg_, rb.centerX(), rb.centerY());
-    ctx.drawIconGlyph(icons::Refresh, rb, 12.5f, rIcon);
-    ctx.popTransform();
+        const Color rIcon = Color::lerp(p.onSurfaceVariant, p.primary, state.weather.loading ? 1.0f : hov);
+        ctx.pushRotate(refreshSpinDeg_, rb.centerX(), rb.centerY());
+        ctx.drawIconGlyph(icons::Refresh, rb, 12.5f, rIcon);
+        ctx.popTransform();
+    }
 }
 
 void DashboardModule::renderMediaCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay) {
@@ -705,6 +721,88 @@ void DashboardModule::renderWeatherCard(RenderCtx& ctx, const AppState& state, c
                      11.0f, FontWeight::Regular, p.onSurfaceVariant.withAlpha(0.65f),
                      HAlign::Left, VAlign::Center, FontFamily::Sans, true, false);
     }
+}
+
+void DashboardModule::renderDeviceStatusCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay) {
+    const Palette& p = state.palette;
+    const Rect& wc = lay.weatherCard;
+    const float hov = clamp01(weatherHoverT_.current);
+
+    ctx.fillRoundedRect(wc, 18.0f, Color::lerp(p.surfaceContainer, p.surfaceContainerHigh, hov * 0.55f));
+    ctx.strokeRoundedRect(wc, 18.0f, 1.0f, p.outlineVariant.withAlpha(0.14f + 0.14f * hov));
+
+    // Left 44x44 rounded network status icon badge
+    const Rect badgeR{ wc.x + 12.0f, wc.centerY() - 22.0f, 44.0f, 44.0f };
+    const bool connected = state.sys.netConnected;
+    const bool isWifi = connected && state.sys.netIsWifi;
+    const Color badgeBg = connected ? p.primaryContainer : p.surfaceContainerHigh;
+    const Color badgeFg = connected ? p.primary : p.onSurfaceVariant.withAlpha(0.65f);
+    const wchar_t netGlyph = !connected
+        ? icons::WifiOff
+        : (isWifi ? icons::Wifi : icons::Ethernet);
+
+    ctx.fillRoundedRect(badgeR, 14.0f, badgeBg);
+    ctx.drawIconGlyph(netGlyph, badgeR, 19.0f, badgeFg);
+
+    // Main text column (full 170px width between badge + 10px gap and 12px right padding)
+    const float tx = badgeR.right() + 10.0f;
+    const float tw = wc.right() - 12.0f - tx;
+
+    // Compact shell mode pill (Tiled / Float) anchored top-right of row 1
+    const std::wstring modeLabel = state.tilingEnabled ? L"Tiled" : L"Float";
+    const Vec2 modeSz = ctx.measureText(modeLabel, 9.5f, FontWeight::SemiBold, FontFamily::Sans);
+    const float pillW = std::max(38.0f, modeSz.x + 12.0f);
+    const Rect modeR{ wc.right() - 12.0f - pillW, wc.y + 14.0f, pillW, 18.0f };
+    const Color modeBg = state.tilingEnabled ? p.primaryContainer : p.surfaceContainerHigh;
+    const Color modeFg = state.tilingEnabled ? p.primary : p.onSurfaceVariant;
+    ctx.fillRoundedRect(modeR, 9.0f, modeBg);
+    ctx.drawText(modeLabel, modeR, 9.5f, FontWeight::SemiBold, modeFg,
+                 HAlign::Center, VAlign::Center, FontFamily::Sans, false, false);
+
+    // Row 1: active connection name (or Disconnected)
+    const std::wstring netTitle = connected
+        ? (state.sys.netName.empty() ? (isWifi ? L"Wi-Fi" : L"Ethernet") : state.sys.netName)
+        : L"Disconnected";
+    const float titleW = std::max(40.0f, modeR.left() - 6.0f - tx);
+    ctx.drawText(netTitle, { tx, wc.y + 13.0f, titleW, 20.0f },
+                 13.0f, FontWeight::SemiBold,
+                 connected ? p.onSurface : p.onSurfaceVariant,
+                 HAlign::Left, VAlign::Center, FontFamily::Sans, true, false);
+
+    // Row 2: local host name + Local status
+    const std::wstring hostSub = state.sys.computerName.empty()
+        ? L"Local device"
+        : (state.sys.computerName + L" \u00B7 Local");
+    ctx.drawText(hostSub, { tx, wc.y + 34.0f, tw, 16.0f },
+                 11.0f, FontWeight::Medium, p.onSurfaceVariant,
+                 HAlign::Left, VAlign::Center, FontFamily::Sans, true, false);
+
+    // Row 3: audio level + active local flags (BT / DND / Awake / Night)
+    std::wstring meta;
+    if (state.audio.muted) {
+        meta = L"Muted";
+    } else {
+        const int volPct = static_cast<int>(clamp01(state.audio.volume) * 100.0f + 0.5f);
+        wchar_t volBuf[24];
+        std::swprintf(volBuf, 24, L"Vol %d%%", volPct);
+        meta = volBuf;
+    }
+    if (state.sys.btAvailable && state.sys.btEnabled) {
+        meta += L" \u00B7 BT";
+    }
+    if (state.dnd) {
+        meta += L" \u00B7 DND";
+    }
+    if (state.keepAwake) {
+        meta += L" \u00B7 Awake";
+    }
+    if (state.sys.nightLightSupported && state.sys.nightLightEnabled) {
+        meta += L" \u00B7 Night";
+    }
+    ctx.drawText(meta, { tx, wc.y + 52.0f, tw, 16.0f },
+                 10.0f, FontWeight::Medium,
+                 state.audio.muted ? p.error.withAlpha(0.85f) : p.onSurfaceVariant.withAlpha(0.78f),
+                 HAlign::Left, VAlign::Center, FontFamily::Sans, true, true);
 }
 
 void DashboardModule::renderCalendarCard(RenderCtx& ctx, const AppState& state, const DashLayout& lay) {
@@ -895,7 +993,7 @@ bool DashboardModule::onMouseMove(float x, float y, const AppState& state) {
     pointerInside_ = inside;
 
     const HoverTarget prev = hover_;
-    if (lay_.refreshBtn.contains(lx, ly))         hover_ = HoverTarget::Refresh;
+    if (state.config.showWeather && lay_.refreshBtn.contains(lx, ly)) hover_ = HoverTarget::Refresh;
     else if (lay_.prevBtn.contains(lx, ly))       hover_ = HoverTarget::Prev;
     else if (lay_.playBtn.contains(lx, ly))       hover_ = HoverTarget::PlayPause;
     else if (lay_.nextBtn.contains(lx, ly))       hover_ = HoverTarget::Next;
@@ -933,11 +1031,22 @@ bool DashboardModule::onMouseDown(float x, float y, int button, const AppState& 
 
     if (!lay_.root.contains(lx, ly)) return false;
 
-    if (lay_.refreshBtn.contains(lx, ly) || lay_.weatherCard.contains(lx, ly)) {
+    if (state.config.showWeather && lay_.refreshBtn.contains(lx, ly)) {
         refreshSpinDeg_ = 1.0f; // Immediate visual kick
         state.emit(Action::simple(ActionKind::RefreshWeather));
         state.animTick();
         state.redraw();
+        return true;
+    }
+    if (lay_.weatherCard.contains(lx, ly)) {
+        if (state.config.showWeather) {
+            refreshSpinDeg_ = 1.0f; // Immediate visual kick
+            state.emit(Action::simple(ActionKind::RefreshWeather));
+            state.animTick();
+            state.redraw();
+        } else {
+            state.emit(Action::openDrawer(DrawerId::ControlCenter));
+        }
         return true;
     }
     if (lay_.prevBtn.contains(lx, ly)) {

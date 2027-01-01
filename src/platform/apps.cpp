@@ -1136,7 +1136,7 @@ std::vector<AppEntry> AppIndexService::getBuiltinCommands() {
         makeCmd(L"elevate",  L"Relaunch elevated (Admin)"),
         makeCmd(L"startup",  L"Install instant logon task"),
         makeCmd(L"settings", L"Open Windows Settings"),
-        makeCmd(L"weather",  L"Refresh weather data"),
+        makeCmd(L"weather",  L"Refresh weather (requires showWeather: true)"),
         makeCmd(L"keys",     L"Show keyboard shortcuts"),
         makeCmd(L"exit",     L"Exit Shell"),
     };
