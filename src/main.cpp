@@ -234,8 +234,8 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
         return CallNextHookEx(nullptr, nCode, wp, lp);
     }
 
-    // While hidden for a fullscreen app, let Windows handle Alt+Tab and Win-key shortcuts
-    // natively so games/video players never get trapped or interrupted.
+    // While hidden for a fullscreen app, let Windows handle Win-key shortcuts natively
+    // so games/video players never get trapped or interrupted; custom Alt+Tab remains active below.
     const bool fsHidden = g_hookFullscreenHidden.load(std::memory_order_relaxed);
 
     // Always intercept Win+Shift+1/2/3 desktop switching and the tiling toggle hotkey
@@ -287,10 +287,15 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
     }
 
     // Custom desktop-linked Alt+Tab / Alt+Shift+Tab / Ctrl+Alt+Tab
-    if (!fsHidden && vk == VK_TAB && isDown && target && g_hookCustomAltTab.load(std::memory_order_relaxed)) {
+    // Stay active over fullscreen apps so Alt+Tab never reverts to the native Windows switcher.
+    if (vk == VK_TAB && isDown && target && g_hookCustomAltTab.load(std::memory_order_relaxed)) {
         const bool altHeld = g_hookAltDown.load(std::memory_order_relaxed) ||
                              ((kbd->flags & LLKHF_ALTDOWN) != 0);
-        const bool winHeld = g_hookWinDown.load(std::memory_order_relaxed);
+        // When fsHidden, Win-key tracking is suspended so g_hookWinDown may be stale;
+        // query physical Win key state directly.
+        const bool winHeld = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                             ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0) ||
+                             (!fsHidden && g_hookWinDown.load(std::memory_order_relaxed));
         if (altHeld && !winHeld) {
             const bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
             const bool ctrlHeld  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -807,7 +812,7 @@ void syncHookFlags(ShellApp& app) {
     g_hookAltTabActive.store(app.state.activeDrawer == DrawerId::AltTab, std::memory_order_relaxed);
     g_hookFullscreenHidden.store(app.state.fullscreenHidden, std::memory_order_relaxed);
     g_fsAutoHideEnabled.store(app.state.config.autoHideFullscreen, std::memory_order_relaxed);
-    app.power.setAltTabHookEnabled(app.state.config.customAltTab && !app.state.fullscreenHidden);
+    app.power.setAltTabHookEnabled(app.state.config.customAltTab);
 }
 
 void pinShellWindowsToAllDesktops(ShellApp& app) {
@@ -1199,7 +1204,10 @@ void updateWindowVisibility(ShellApp& app) {
         };
         hideWin(app.frameHwnd);
         hideWin(app.barHwnd);
-        hideWin(app.drawerHwnd);
+        if (!(app.state.shellVisible && app.state.fullscreenHidden &&
+              app.state.activeDrawer == DrawerId::AltTab)) {
+            hideWin(app.drawerHwnd);
+        }
         hideWin(app.passiveHwnd);
         hideWin(app.dockHwnd);
         hideWin(app.dashHwnd);
@@ -1258,6 +1266,14 @@ void updateFullscreenState(ShellApp& app) {
             raiseTopmost(app);
             markAllDirty(app);
         }
+        return;
+    }
+
+    // While the custom Alt+Tab overlay is open, drawerHwnd is our own PID so
+    // isForegroundFullscreen() returns false. Do not treat that as exiting fullscreen
+    // or close Alt+Tab — doing so would flash the bar/frame/AppBar behind it.
+    if (app.state.activeDrawer == DrawerId::AltTab) {
+        enforceTaskbarIfActive(app);
         return;
     }
 
@@ -1366,6 +1382,10 @@ void closeActiveDrawer(ShellApp& app) {
     app.filletAnim.to(0.0f, AnimCurve::ExpressiveFastEffects, app.state.config.animScale);
 
     if (app.drawerHwnd) {
+        if (app.state.fullscreenHidden) {
+            SetWindowPos(app.drawerHwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+        }
         ShowWindow(app.drawerHwnd, SW_HIDE);
     }
     updateFrameRegion(app, true);
@@ -1373,6 +1393,12 @@ void closeActiveDrawer(ShellApp& app) {
     app.dirtyBar = true;
     app.dirtyDrawer = false;
     app.animating = true;
+
+    if (prev == DrawerId::AltTab && app.state.config.autoHideFullscreen && app.msgHwnd) {
+        if (!g_fsCheckPending.exchange(true, std::memory_order_acq_rel)) {
+            PostMessageW(app.msgHwnd, WM_APP_FULLSCREEN_CHECK, 0, 0);
+        }
+    }
 }
 
 void openDrawer(ShellApp& app, DrawerId id) {
@@ -1403,7 +1429,7 @@ void openDrawer(ShellApp& app, DrawerId id) {
     if (app.barKbFocusActive) {
         releaseBarKeyboardFocus(app);
     }
-    if (app.state.fullscreenHidden) {
+    if (app.state.fullscreenHidden && id != DrawerId::AltTab) {
         return;
     }
     if (!app.state.shellVisible) {
@@ -1671,7 +1697,9 @@ bool renderDrawer(ShellApp& app) {
         app.dirtyDrawer = false;
         return false;
     }
-    if (!app.state.shellVisible || app.state.fullscreenHidden) {
+    const bool allowFullscreenAltTab =
+        (app.state.activeDrawer == DrawerId::AltTab && app.state.shellVisible);
+    if (!app.state.shellVisible || (app.state.fullscreenHidden && !allowFullscreenAltTab)) {
         if (app.drawerHwnd && IsWindowVisible(app.drawerHwnd)) {
             ShowWindow(app.drawerHwnd, SW_HIDE);
         }
@@ -3886,7 +3914,7 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                        delta, sticky ? 1 : 0, source, app.state.fullscreenHidden ? 1 : 0);
             OutputDebugStringW(dbg);
         }
-        if (app.state.config.customAltTab && !app.state.fullscreenHidden) {
+        if (app.state.config.customAltTab) {
             handleAltTabStep(app, delta, sticky, true);
         }
         return 0;
