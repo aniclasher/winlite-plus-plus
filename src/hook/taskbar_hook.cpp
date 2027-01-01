@@ -1,37 +1,120 @@
 #include <windows.h>
 #include <commctrl.h>
+#include <objbase.h>
 
+#include <atomic>
 #include <cstring>
 #include <cwchar>
 
 namespace {
 
-constexpr UINT_PTR kSubclassId = 0x574C5050; // "WLPP"
+constexpr UINT_PTR kTraySubclassId    = 0x574C5050; // "WLPP"
+constexpr UINT_PTR kProgmanSubclassId = 0x574C504D; // "WLPM"
+
 constexpr wchar_t kShmName[]        = L"Local\\WinLitePP_TaskbarHook_Shm";
 constexpr wchar_t kAliveEventName[] = L"Local\\WinLitePP_TaskbarHook_Alive";
 constexpr wchar_t kHookCmdMsgName[] = L"WinLitePP_TaskbarHookCmd";
 constexpr wchar_t kWinTapMsgName[]  = L"WinLitePP_RemoteWinTap";
 constexpr wchar_t kHostMsgClass[]   = L"WinLitePPMsgWnd";
 
+// WPARAM source tags posted with WinLitePP_RemoteWinTap (for diagnostics).
+constexpr WPARAM kTapSourceShowStartView   = 1;
+constexpr WPARAM kTapSourceGetMsgTasklist  = 2;
+constexpr WPARAM kTapSourceProgmanTasklist = 3;
+constexpr WPARAM kTapSourceTrayTasklist    = 4;
+
+constexpr ULONGLONG kWinTapDebounceMs = 100;
+
 struct TaskbarHookShm {
-    volatile LONG suppressTaskbar; // 1 = keep Shell_TrayWnd / Shell_SecondaryTrayWnd hidden
-    volatile LONG unloadFlag;      // 1 = remove subclass and optionally restore visibility
+    volatile LONG suppressTaskbar; // 1 = keep tray hidden + intercept Win/SC_TASKLIST
+    volatile LONG unloadFlag;      // 1 = remove subclasses, restore vtable, optionally restore visibility
     volatile DWORD hostPid;        // WinLite++ PID
+    volatile LONG diagnosticsLog;  // 1 = emit OutputDebugStringW diagnostics
 };
+
+// Verified Windows 10 RS1-22H2 (14393-19045) ImmersiveLauncher COM GUIDs
+// (matches Open-Shell StartMenuDLL.cpp:235-242 and ExplorerPatcher StartMenu.h:31-41).
+constexpr CLSID kClsidImmersiveShell = {
+    0xc2f03a33, 0x21f5, 0x47fa, { 0xb4, 0xbb, 0x15, 0x63, 0x62, 0xa2, 0xf2, 0x39 }
+};
+constexpr GUID kSidImmersiveLauncher = {
+    0x6f86e01c, 0xc649, 0x4d61, { 0xbe, 0x23, 0xf1, 0x32, 0x2d, 0xde, 0xca, 0x9d }
+};
+constexpr GUID kIidIImmersiveLauncher10RS = {
+    0xd8d60399, 0xa0f1, 0xf987, { 0x55, 0x51, 0x32, 0x1f, 0xd1, 0xb4, 0x98, 0x64 }
+};
+constexpr GUID kIidServiceProvider = {
+    0x6d5140c1, 0x7436, 0x11ce, { 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa }
+};
+
+// IImmersiveLauncher10RS inherits IUnknown (slots 0..2); slot 3 is ShowStartView(int method, int flags).
+constexpr size_t kShowStartViewVtblIndex = 3;
+
+struct IServiceProviderMin : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE QueryService(REFGUID guidService, REFIID riid, void** ppvObject) = 0;
+};
+
+using ShowStartViewFn = HRESULT(STDMETHODCALLTYPE*)(void* pThis, int method, int flags);
+using CreateRectRgnFn = HRGN(WINAPI*)(int, int, int, int);
+using DeleteObjectFn  = BOOL(WINAPI*)(HGDIOBJ);
+using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
 
 UINT g_cmdMsg = 0;
 UINT g_winTapMsg = 0;
-HANDLE g_shmHandle = nullptr;
-TaskbarHookShm* g_shm = nullptr;
 HMODULE g_selfModule = nullptr;
 
-using CreateRectRgnFn = HRGN(WINAPI*)(int, int, int, int);
-using DeleteObjectFn  = BOOL(WINAPI*)(HGDIOBJ);
+SRWLOCK g_shmLock = SRWLOCK_INIT;
+HANDLE g_shmHandle = nullptr;
+TaskbarHookShm* g_shm = nullptr;
+
 CreateRectRgnFn g_createRectRgn = nullptr;
 DeleteObjectFn  g_deleteObject  = nullptr;
-bool g_gdiResolved = false;
+std::atomic<bool> g_gdiResolved{ false };
+
+std::atomic<LONG>      g_subclassCount{ 0 };
+std::atomic<ULONGLONG> g_lastWinTapMs{ 0 };
+std::atomic<bool>      g_selfPinned{ false };
+
+std::atomic<bool>            g_launcherHookInstalled{ false };
+std::atomic<void**>          g_launcherVtableSlot{ nullptr };
+std::atomic<ShowStartViewFn> g_origShowStartView{ nullptr };
+std::atomic<LONG>            g_inShowStartView{ 0 };
 
 thread_local bool t_inHide = false;
+
+LRESULT CALLBACK ProgmanSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                     UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
+
+// Pin this DLL inside explorer.exe before registering any subclass proc or COM vtable
+// hook. If the host crashes/is killed without sending wp==2, Windows unhooks WH_CALLWNDPROC
+// and WH_GETMESSAGE automatically; without pinning, the DLL unmaps while Explorer still
+// holds pointers to ProgmanSubclassProc/TraySubclassProc/HookedShowStartView -> 0xc0000005.
+// Must NEVER be called from DllMain.
+bool ensureSelfPinned() {
+    if (g_selfPinned.load(std::memory_order_acquire)) return true;
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&ProgmanSubclassProc), &pinned) || !pinned) {
+        return false;
+    }
+    g_selfPinned.store(true, std::memory_order_release);
+    return true;
+}
+
+void logDiag(const wchar_t* msg) {
+    if (!msg) return;
+    OutputDebugStringW(msg);
+}
+
+void logDiagFlagged(const wchar_t* msg) {
+    AcquireSRWLockShared(&g_shmLock);
+    const bool enabled = (g_shm && g_shm->diagnosticsLog != 0);
+    ReleaseSRWLockShared(&g_shmLock);
+    if (enabled) {
+        logDiag(msg);
+    }
+}
 
 void ensureRegisteredMessages() {
     if (g_cmdMsg == 0) {
@@ -43,8 +126,7 @@ void ensureRegisteredMessages() {
 }
 
 void ensureGdiProcs() {
-    if (g_gdiResolved) return;
-    g_gdiResolved = true;
+    if (g_gdiResolved.load(std::memory_order_acquire)) return;
     HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
     if (!gdi) {
         gdi = LoadLibraryW(L"gdi32.dll");
@@ -54,7 +136,15 @@ void ensureGdiProcs() {
         FARPROC pDelete = GetProcAddress(gdi, "DeleteObject");
         std::memcpy(&g_createRectRgn, &pCreate, sizeof(g_createRectRgn));
         std::memcpy(&g_deleteObject, &pDelete, sizeof(g_deleteObject));
+        g_gdiResolved.store(true, std::memory_order_release);
     }
+}
+
+bool isPrimaryTrayWindow(HWND hwnd) {
+    if (!hwnd) return false;
+    wchar_t cls[64] = {};
+    int len = GetClassNameW(hwnd, cls, 63);
+    return len > 0 && wcscmp(cls, L"Shell_TrayWnd") == 0;
 }
 
 bool isTaskbarWindow(HWND hwnd) {
@@ -66,21 +156,77 @@ bool isTaskbarWindow(HWND hwnd) {
            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
 }
 
+bool isProgmanWindow(HWND hwnd) {
+    if (!hwnd) return false;
+    wchar_t cls[64] = {};
+    int len = GetClassNameW(hwnd, cls, 63);
+    return len > 0 && wcscmp(cls, L"Progman") == 0;
+}
+
+bool isWin10RSBuild() {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    FARPROC raw = GetProcAddress(ntdll, "RtlGetVersion");
+    RtlGetVersionFn fn = nullptr;
+    std::memcpy(&fn, &raw, sizeof(fn));
+    if (!fn) return false;
+    OSVERSIONINFOW ovi = {};
+    ovi.dwOSVersionInfoSize = sizeof(ovi);
+    if (fn(&ovi) != 0) return false;
+    // Windows 10 RS1 (14393) through 22H2 (19045).
+    // Windows 11 (22000+) uses a different Start/hotkey path (ShellRegisterHotKey).
+    return ovi.dwMajorVersion == 10 &&
+           ovi.dwBuildNumber >= 14393 &&
+           ovi.dwBuildNumber <= 19045;
+}
+
+bool isAddressInTwinUi(const void* addr) {
+    if (!addr) return false;
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(addr), &mod) || !mod) {
+        return false;
+    }
+    wchar_t path[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameW(mod, path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    const wchar_t* base = wcsrchr(path, L'\\');
+    base = base ? (base + 1) : path;
+    return _wcsicmp(base, L"twinui.pcshell.dll") == 0 ||
+           _wcsicmp(base, L"twinui.dll") == 0;
+}
+
 bool ensureShmMapped() {
-    if (g_shm) return true;
+    AcquireSRWLockShared(&g_shmLock);
+    const bool already = (g_shm != nullptr);
+    ReleaseSRWLockShared(&g_shmLock);
+    if (already) return true;
+
+    AcquireSRWLockExclusive(&g_shmLock);
+    if (g_shm) {
+        ReleaseSRWLockExclusive(&g_shmLock);
+        return true;
+    }
     HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, kShmName);
-    if (!h) return false;
+    if (!h) {
+        ReleaseSRWLockExclusive(&g_shmLock);
+        return false;
+    }
     auto* p = static_cast<TaskbarHookShm*>(MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(TaskbarHookShm)));
     if (!p) {
         CloseHandle(h);
+        ReleaseSRWLockExclusive(&g_shmLock);
         return false;
     }
     g_shmHandle = h;
     g_shm = p;
+    ReleaseSRWLockExclusive(&g_shmLock);
     return true;
 }
 
 void releaseShm() {
+    AcquireSRWLockExclusive(&g_shmLock);
     if (g_shm) {
         UnmapViewOfFile(g_shm);
         g_shm = nullptr;
@@ -89,6 +235,29 @@ void releaseShm() {
         CloseHandle(g_shmHandle);
         g_shmHandle = nullptr;
     }
+    ReleaseSRWLockExclusive(&g_shmLock);
+}
+
+void releaseShmIfUnused() {
+    if (g_subclassCount.load(std::memory_order_acquire) <= 0 &&
+        !g_launcherHookInstalled.load(std::memory_order_acquire)) {
+        releaseShm();
+    }
+}
+
+bool readShmState(bool& suppress, DWORD& hostPid, bool& diag) {
+    suppress = false;
+    hostPid = 0;
+    diag = false;
+    if (!ensureShmMapped()) return false;
+    AcquireSRWLockShared(&g_shmLock);
+    if (g_shm) {
+        suppress = (g_shm->suppressTaskbar != 0 && g_shm->unloadFlag == 0);
+        hostPid = g_shm->hostPid;
+        diag = (g_shm->diagnosticsLog != 0);
+    }
+    ReleaseSRWLockShared(&g_shmLock);
+    return true;
 }
 
 bool isProcessAliveByPid(DWORD pid) {
@@ -128,16 +297,207 @@ bool isHostAlive() {
 
     // Secondary fallback: verify host process directly via SHM hostPid so transient
     // event-lookup failures never spuriously unsubclass and flash the native taskbar.
-    if (ensureShmMapped() && g_shm && g_shm->unloadFlag == 0) {
-        return isProcessAliveByPid(g_shm->hostPid);
+    if (ensureShmMapped()) {
+        DWORD pid = 0;
+        LONG unload = 1;
+        AcquireSRWLockShared(&g_shmLock);
+        if (g_shm) {
+            unload = g_shm->unloadFlag;
+            pid = g_shm->hostPid;
+        }
+        ReleaseSRWLockShared(&g_shmLock);
+        if (unload == 0) {
+            return isProcessAliveByPid(pid);
+        }
     }
     return false;
 }
 
 bool isSuppressActive() {
-    if (!ensureShmMapped() || !g_shm) return false;
-    return g_shm->suppressTaskbar != 0 && g_shm->unloadFlag == 0;
+    bool suppress = false;
+    DWORD pid = 0;
+    bool diag = false;
+    if (!readShmState(suppress, pid, diag)) return false;
+    return suppress;
 }
+
+void postWinTapToHost(WPARAM sourceTag) {
+    ensureRegisteredMessages();
+    if (g_winTapMsg == 0) return;
+
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG prev = g_lastWinTapMs.load(std::memory_order_acquire);
+    if (prev != 0 && (now - prev) < kWinTapDebounceMs) {
+        return;
+    }
+    if (!g_lastWinTapMs.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    bool suppress = false;
+    DWORD hostPid = 0;
+    bool diag = false;
+    readShmState(suppress, hostPid, diag);
+
+    HWND host = FindWindowW(kHostMsgClass, nullptr);
+    if (!host) {
+        if (diag) {
+            logDiag(L"[WinLite++ Hook] Win tap intercepted, but WinLitePPMsgWnd not found");
+        }
+        return;
+    }
+
+    if (hostPid != 0) {
+        // Explorer is permitted to grant foreground activation right after Win/Ctrl+Esc.
+        AllowSetForegroundWindow(hostPid);
+    }
+    PostMessageW(host, g_winTapMsg, sourceTag, 0);
+}
+
+// ============================================================================
+// Layer 2: Windows 10 IImmersiveLauncher10RS::ShowStartView vtable hook
+// ============================================================================
+
+HRESULT STDMETHODCALLTYPE HookedShowStartView(void* pThis, int method, int flags) {
+    g_inShowStartView.fetch_add(1, std::memory_order_acq_rel);
+    ShowStartViewFn orig = g_origShowStartView.load(std::memory_order_acquire);
+
+    HRESULT hr = S_OK;
+    if (isHostAlive() && isSuppressActive()) {
+        logDiagFlagged(L"[WinLite++ Hook] Suppressed IImmersiveLauncher10RS::ShowStartView");
+        postWinTapToHost(kTapSourceShowStartView);
+        hr = S_OK;
+    } else if (orig) {
+        hr = orig(pThis, method, flags);
+    }
+
+    g_inShowStartView.fetch_sub(1, std::memory_order_acq_rel);
+    return hr;
+}
+
+bool replacePointerAtomic(void** slot, void* newPtr, void** outOldPtr) {
+    if (!slot) return false;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        return false;
+    }
+    void* oldVal = InterlockedExchangePointer(slot, newPtr);
+    DWORD unused = 0;
+    VirtualProtect(slot, sizeof(void*), oldProt, &unused);
+    if (outOldPtr) *outOldPtr = oldVal;
+    return true;
+}
+
+void refreshShmIfStale() {
+    AcquireSRWLockShared(&g_shmLock);
+    const bool hasShm = (g_shm != nullptr);
+    const LONG unload = hasShm ? g_shm->unloadFlag : 0;
+    const DWORD pid = hasShm ? g_shm->hostPid : 0;
+    ReleaseSRWLockShared(&g_shmLock);
+
+    if (hasShm && (unload != 0 || !isProcessAliveByPid(pid))) {
+        releaseShm();
+        g_lastWinTapMs.store(0, std::memory_order_release);
+    }
+    ensureShmMapped();
+}
+
+void installImmersiveLauncherHook() {
+    if (g_launcherHookInstalled.load(std::memory_order_acquire)) return;
+    if (!ensureSelfPinned()) {
+        logDiagFlagged(L"[WinLite++ Hook] Aborting ShowStartView hook: failed to pin DLL");
+        return;
+    }
+    if (!isWin10RSBuild()) {
+        logDiagFlagged(L"[WinLite++ Hook] Skipping IImmersiveLauncher10RS vtable hook (non-Win10 RS build)");
+        return;
+    }
+
+    // Must never be called from DllMain; runs on Explorer's already-initialized Shell_TrayWnd STA thread.
+    IServiceProviderMin* sp = nullptr;
+    HRESULT hr = CoCreateInstance(kClsidImmersiveShell, nullptr, CLSCTX_LOCAL_SERVER,
+                                  kIidServiceProvider, reinterpret_cast<void**>(&sp));
+    if (FAILED(hr) || !sp) {
+        logDiagFlagged(L"[WinLite++ Hook] CoCreateInstance(CLSID_ImmersiveShell) failed");
+        return;
+    }
+
+    IUnknown* launcher = nullptr;
+    hr = sp->QueryService(kSidImmersiveLauncher, kIidIImmersiveLauncher10RS,
+                          reinterpret_cast<void**>(&launcher));
+    sp->Release();
+    if (FAILED(hr) || !launcher) {
+        logDiagFlagged(L"[WinLite++ Hook] QueryService(SID_ImmersiveLauncher) failed");
+        return;
+    }
+
+    void** vtbl = *reinterpret_cast<void***>(launcher);
+    void** slot = vtbl ? &vtbl[kShowStartViewVtblIndex] : nullptr;
+    void* curFn = slot ? *slot : nullptr;
+
+    // Never patch a COM proxy/stub (e.g. combase.dll/rpcrt4.dll); only patch real TwinUI code.
+    if (!slot || !curFn || curFn == reinterpret_cast<void*>(&HookedShowStartView) || !isAddressInTwinUi(curFn)) {
+        logDiagFlagged(L"[WinLite++ Hook] Skipping ShowStartView patch (target not in twinui/twinui.pcshell)");
+        launcher->Release();
+        return;
+    }
+
+    ShowStartViewFn origFn = nullptr;
+    std::memcpy(&origFn, &curFn, sizeof(origFn));
+    g_origShowStartView.store(origFn, std::memory_order_release);
+    g_launcherVtableSlot.store(slot, std::memory_order_release);
+
+    void* replaced = nullptr;
+    if (replacePointerAtomic(slot, reinterpret_cast<void*>(&HookedShowStartView), &replaced)) {
+        if (replaced != curFn && replaced != reinterpret_cast<void*>(&HookedShowStartView)) {
+            // Concurrent writer won; restore immediately and abort.
+            replacePointerAtomic(slot, replaced, nullptr);
+            g_launcherVtableSlot.store(nullptr, std::memory_order_release);
+            g_origShowStartView.store(nullptr, std::memory_order_release);
+            logDiagFlagged(L"[WinLite++ Hook] ShowStartView patch race detected; rolled back");
+        } else {
+            g_launcherHookInstalled.store(true, std::memory_order_release);
+            logDiagFlagged(L"[WinLite++ Hook] Installed IImmersiveLauncher10RS::ShowStartView vtable hook");
+        }
+    } else {
+        g_launcherVtableSlot.store(nullptr, std::memory_order_release);
+        g_origShowStartView.store(nullptr, std::memory_order_release);
+        logDiagFlagged(L"[WinLite++ Hook] VirtualProtect failed for ShowStartView vtable slot");
+    }
+
+    launcher->Release();
+}
+
+void removeImmersiveLauncherHook(bool waitForInflight) {
+    if (!g_launcherHookInstalled.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    void** slot = g_launcherVtableSlot.exchange(nullptr, std::memory_order_acq_rel);
+    ShowStartViewFn origFn = g_origShowStartView.load(std::memory_order_acquire);
+    if (slot && origFn && *slot == reinterpret_cast<void*>(&HookedShowStartView)) {
+        void* origPtr = nullptr;
+        std::memcpy(&origPtr, &origFn, sizeof(origPtr));
+        replacePointerAtomic(slot, origPtr, nullptr);
+        // Never touch SRWLOCK or OutputDebugStringW under the loader lock (DllMain detach).
+        if (waitForInflight) {
+            logDiagFlagged(L"[WinLite++ Hook] Restored IImmersiveLauncher10RS::ShowStartView vtable slot");
+        }
+    }
+    if (waitForInflight) {
+        // Restore vtable slot and drain in-flight calls BEFORE clearing g_origShowStartView
+        // so concurrent callers entering HookedShowStartView never observe orig == nullptr.
+        for (int i = 0; i < 200 && g_inShowStartView.load(std::memory_order_acquire) > 0; ++i) {
+            SwitchToThread();
+        }
+        if (g_inShowStartView.load(std::memory_order_acquire) == 0) {
+            g_origShowStartView.store(nullptr, std::memory_order_release);
+        }
+    }
+}
+
+// ============================================================================
+// Tray Region Helpers & Subclass Procedures
+// ============================================================================
 
 void applyEmptyRegion(HWND hwnd) {
     RECT rc = {};
@@ -171,13 +531,58 @@ void hideTrayWindowNow(HWND hwnd) {
     t_inHide = false;
 }
 
+void removeSubclassAndDecrement(HWND hwnd, SUBCLASSPROC proc, UINT_PTR id) {
+    if (RemoveWindowSubclass(hwnd, proc, id)) {
+        LONG left = g_subclassCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (left < 0) {
+            g_subclassCount.store(0, std::memory_order_release);
+        }
+    }
+}
+
+LRESULT CALLBACK ProgmanSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                     UINT_PTR uIdSubclass, DWORD_PTR /*dwRefData*/) {
+    ensureRegisteredMessages();
+
+    if (msg == g_cmdMsg) {
+        if (wp == 2) {
+            removeSubclassAndDecrement(hwnd, ProgmanSubclassProc, uIdSubclass);
+            releaseShmIfUnused();
+            return 0;
+        }
+        return 0;
+    }
+
+    if (msg == WM_NCDESTROY) {
+        removeSubclassAndDecrement(hwnd, ProgmanSubclassProc, uIdSubclass);
+        releaseShmIfUnused();
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+
+    // Fail-safe: never hide or alter Progman! Only detach if host exited unexpectedly.
+    if (!isHostAlive()) {
+        removeSubclassAndDecrement(hwnd, ProgmanSubclassProc, uIdSubclass);
+        releaseShmIfUnused();
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+
+    if (msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_TASKLIST && isSuppressActive()) {
+        logDiagFlagged(L"[WinLite++ Hook] Suppressed sent Progman WM_SYSCOMMAND(SC_TASKLIST)");
+        postWinTapToHost(kTapSourceProgmanTasklist);
+        return 0;
+    }
+
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 LRESULT CALLBACK TraySubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                   UINT_PTR uIdSubclass, DWORD_PTR /*dwRefData*/) {
     ensureRegisteredMessages();
 
     if (msg == g_cmdMsg) {
         if (wp == 1) {
-            hideTrayWindowNow(hwnd);
+            // WinLiteTaskbarCallWndProc already ran hideTrayWindowNow + installImmersiveLauncherHook
+            // for this message before dispatching it here.
             return 0;
         }
         if (wp == 0) {
@@ -186,9 +591,12 @@ LRESULT CALLBACK TraySubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             return 0;
         }
         if (wp == 2) {
-            RemoveWindowSubclass(hwnd, TraySubclassProc, uIdSubclass);
+            if (isPrimaryTrayWindow(hwnd)) {
+                removeImmersiveLauncherHook(true);
+            }
+            removeSubclassAndDecrement(hwnd, TraySubclassProc, uIdSubclass);
             clearWindowRegion(hwnd);
-            releaseShm();
+            releaseShmIfUnused();
             if (lp != 0) {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
@@ -197,16 +605,23 @@ LRESULT CALLBACK TraySubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
     }
 
     if (msg == WM_NCDESTROY) {
-        RemoveWindowSubclass(hwnd, TraySubclassProc, uIdSubclass);
+        if (isPrimaryTrayWindow(hwnd)) {
+            removeImmersiveLauncherHook(true);
+        }
+        removeSubclassAndDecrement(hwnd, TraySubclassProc, uIdSubclass);
+        releaseShmIfUnused();
         return DefSubclassProc(hwnd, msg, wp, lp);
     }
 
     // Fail-safe: check host liveness once per message. If WinLite++ crashed or exited
-    // without sending wp==2, immediately unsubclass, clear region, and restore taskbar.
+    // without sending wp==2, immediately restore vtable hook, unsubclass, and show taskbar.
     if (!isHostAlive()) {
-        RemoveWindowSubclass(hwnd, TraySubclassProc, uIdSubclass);
+        if (isPrimaryTrayWindow(hwnd)) {
+            removeImmersiveLauncherHook(true);
+        }
+        removeSubclassAndDecrement(hwnd, TraySubclassProc, uIdSubclass);
         clearWindowRegion(hwnd);
-        releaseShm();
+        releaseShmIfUnused();
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         return DefSubclassProc(hwnd, msg, wp, lp);
     }
@@ -280,15 +695,10 @@ LRESULT CALLBACK TraySubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                 return MA_NOACTIVATEANDEAT;
             }
             case WM_SYSCOMMAND: {
-                // When an elevated app (e.g. Task Manager) has focus, WH_KEYBOARD_LL cannot
-                // swallow Win / Ctrl+Esc. Intercept SC_TASKLIST directly inside Explorer so
-                // the native taskbar does not pop up and forward the tap to WinLite++ Launcher.
                 if ((wp & 0xFFF0) == SC_TASKLIST) {
                     applyEmptyRegion(hwnd);
-                    HWND host = FindWindowW(kHostMsgClass, nullptr);
-                    if (host && g_winTapMsg != 0) {
-                        PostMessageW(host, g_winTapMsg, 0, 0);
-                    }
+                    logDiagFlagged(L"[WinLite++ Hook] Suppressed sent Tray WM_SYSCOMMAND(SC_TASKLIST)");
+                    postWinTapToHost(kTapSourceTrayTasklist);
                     return 0;
                 }
                 break;
@@ -303,21 +713,74 @@ LRESULT CALLBACK TraySubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
 
 } // namespace
 
+// Layer 1 (Open-Shell / ExplorerPatcher style): intercept posted WM_SYSCOMMAND(SC_TASKLIST)
+// in Progman, Shell_TrayWnd, Shell_SecondaryTrayWnd, and ApplicationManager_DesktopShellWindow.
+extern "C" __declspec(dllexport) LRESULT CALLBACK WinLiteTaskbarGetMsgProc(int nCode, WPARAM wp, LPARAM lp) {
+    if (nCode == HC_ACTION && wp == PM_REMOVE && lp) {
+        auto* msg = reinterpret_cast<MSG*>(lp);
+        if (msg->message == WM_SYSCOMMAND && (msg->wParam & 0xFFF0) == SC_TASKLIST) {
+            if (isHostAlive() && isSuppressActive()) {
+                logDiagFlagged(L"[WinLite++ Hook] Suppressed queued WH_GETMESSAGE WM_SYSCOMMAND(SC_TASKLIST)");
+                msg->message = WM_NULL;
+                postWinTapToHost(kTapSourceGetMsgTasklist);
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, nCode, wp, lp);
+}
+
 extern "C" __declspec(dllexport) LRESULT CALLBACK WinLiteTaskbarCallWndProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode >= 0 && lp) {
         ensureRegisteredMessages();
         const auto* cwp = reinterpret_cast<const CWPSTRUCT*>(lp);
-        if (cwp && cwp->message == g_cmdMsg && isTaskbarWindow(cwp->hwnd)) {
-            if (cwp->wParam == 1) {
-                if (SetWindowSubclass(cwp->hwnd, TraySubclassProc, kSubclassId, 0)) {
+        if (cwp && cwp->message == g_cmdMsg) {
+            if (isTaskbarWindow(cwp->hwnd)) {
+                if (cwp->wParam == 1) {
+                    refreshShmIfStale();
                     hideTrayWindowNow(cwp->hwnd);
+                    // Pin BEFORE installing any callback pointer into Explorer.
+                    if (!ensureSelfPinned()) {
+                        logDiagFlagged(L"[WinLite++ Hook] Aborting Tray subclass/vtable hook: failed to pin DLL");
+                    } else {
+                        DWORD_PTR existing = 0;
+                        if (!GetWindowSubclass(cwp->hwnd, TraySubclassProc, kTraySubclassId, &existing)) {
+                            if (SetWindowSubclass(cwp->hwnd, TraySubclassProc, kTraySubclassId, 0)) {
+                                g_subclassCount.fetch_add(1, std::memory_order_acq_rel);
+                            }
+                        }
+                        if (isPrimaryTrayWindow(cwp->hwnd)) {
+                            installImmersiveLauncherHook();
+                        }
+                    }
+                } else if (cwp->wParam == 2) {
+                    if (isPrimaryTrayWindow(cwp->hwnd)) {
+                        removeImmersiveLauncherHook(true);
+                    }
+                    removeSubclassAndDecrement(cwp->hwnd, TraySubclassProc, kTraySubclassId);
+                    clearWindowRegion(cwp->hwnd);
+                    releaseShmIfUnused();
+                    if (cwp->lParam != 0) {
+                        ShowWindow(cwp->hwnd, SW_SHOWNOACTIVATE);
+                    }
                 }
-            } else if (cwp->wParam == 2) {
-                RemoveWindowSubclass(cwp->hwnd, TraySubclassProc, kSubclassId);
-                clearWindowRegion(cwp->hwnd);
-                releaseShm();
-                if (cwp->lParam != 0) {
-                    ShowWindow(cwp->hwnd, SW_SHOWNOACTIVATE);
+            } else if (isProgmanWindow(cwp->hwnd)) {
+                if (cwp->wParam == 1) {
+                    refreshShmIfStale();
+                    // Pin BEFORE installing ProgmanSubclassProc so abrupt host exit cannot crash Explorer.
+                    if (!ensureSelfPinned()) {
+                        logDiagFlagged(L"[WinLite++ Hook] Aborting Progman subclass: failed to pin DLL");
+                    } else {
+                        DWORD_PTR existing = 0;
+                        if (!GetWindowSubclass(cwp->hwnd, ProgmanSubclassProc, kProgmanSubclassId, &existing)) {
+                            if (SetWindowSubclass(cwp->hwnd, ProgmanSubclassProc, kProgmanSubclassId, 0)) {
+                                g_subclassCount.fetch_add(1, std::memory_order_acq_rel);
+                                logDiagFlagged(L"[WinLite++ Hook] Subclassed Progman for sent SC_TASKLIST");
+                            }
+                        }
+                    }
+                } else if (cwp->wParam == 2) {
+                    removeSubclassAndDecrement(cwp->hwnd, ProgmanSubclassProc, kProgmanSubclassId);
+                    releaseShmIfUnused();
                 }
             }
         }
@@ -325,12 +788,17 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK WinLiteTaskbarCallWndProc(int 
     return CallNextHookEx(nullptr, nCode, wp, lp);
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         g_selfModule = hModule;
         DisableThreadLibraryCalls(hModule);
         ensureRegisteredMessages();
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        // Defensive backstop only on explicit dynamic unload (lpReserved == nullptr).
+        // Primary teardown happens synchronously on wp==2 before UnhookWindowsHookEx.
+        if (lpReserved == nullptr) {
+            removeImmersiveLauncherHook(false);
+        }
         releaseShm();
     }
     return TRUE;

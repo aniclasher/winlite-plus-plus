@@ -27,17 +27,19 @@ public:
     // Saves original taskbar visibility and ABM_GETSTATE on first hide, toggles
     // Shell_TrayWnd + Shell_SecondaryTrayWnd, and restores idempotently (safe to call
     // multiple times / on exit). Uses an Open-Shell / ExplorerPatcher-style thread-targeted
-    // WH_CALLWNDPROC + SetWindowSubclass hook DLL (winlite-pp-hook.dll) inside explorer.exe
-    // with empty window region clipping so the native taskbar cannot reappear even when
-    // elevated apps like Task Manager have focus or non-admin fullscreen apps transition.
-    // Falls back gracefully to EVENT_OBJECT_SHOW + EVENT_OBJECT_LOCATIONCHANGE WinEventHooks
-    // and ABS_AUTOHIDE if the DLL is unavailable or disabled.
+    // WH_CALLWNDPROC + WH_GETMESSAGE hook DLL (winlite-pp-hook.dll) inside explorer.exe
+    // covering Shell_TrayWnd, Shell_SecondaryTrayWnd, Progman, and
+    // ApplicationManager_DesktopShellWindow, with empty window region clipping and
+    // Windows 10 IImmersiveLauncher10RS::ShowStartView interception so neither the native
+    // taskbar nor the native Start menu pops up even when elevated apps like Task Manager
+    // have focus. Falls back gracefully to EVENT_OBJECT_SHOW + EVENT_OBJECT_LOCATIONCHANGE
+    // WinEventHooks and ABS_AUTOHIDE if the DLL is unavailable or disabled.
     bool setTaskbarHidden(bool hidden);
     void enforceTaskbarHidden();
     void reinstallTaskbarHook();
     void restoreTaskbar();
     bool isTaskbarHidden() const noexcept { return taskbarHidden_; }
-    bool isTaskbarHookActive() const noexcept { return !trayHooks_.empty(); }
+    bool isTaskbarHookActive() const noexcept { return !trayHooks_.empty() || !getMsgHooks_.empty(); }
 
     // Optional runtime controls (safe to call before or after setTaskbarHidden).
     void setHookDllEnabled(bool enabled);
@@ -89,7 +91,9 @@ private:
     HANDLE hookAliveEvent_ = nullptr;
     UINT hookCmdMsg_ = 0;
     std::vector<HHOOK> trayHooks_;
+    std::vector<HHOOK> getMsgHooks_;
     std::vector<DWORD> hookedTids_;
+    std::vector<DWORD> hookedGetMsgTids_;
     DWORD hookedExplorerPid_ = 0;
     DWORD failedExplorerPid_ = 0;
     ULONGLONG hookRetryAfterTick_ = 0;

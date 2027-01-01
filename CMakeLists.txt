@@ -67,6 +67,7 @@ target_link_libraries(winlite-pp-hook PRIVATE
     user32
     comctl32
     kernel32
+    ole32
 )
 
 add_executable(winlite-pp WIN32

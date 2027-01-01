@@ -396,6 +396,7 @@ struct ShellApp {
     HWINEVENTHOOK shellBootHook  = nullptr;
     bool pendingTaskbarHide      = false;
     uint64_t shellBootDeadlineMs = 0;
+    uint64_t lastWinTapMs        = 0;
 
     // Windows
     HWND msgHwnd     = nullptr;
@@ -972,6 +973,18 @@ void pushToastInternal(ShellApp& app, const std::wstring& title, const std::wstr
     app.animating = true;
 }
 
+void raisePassiveTopmost(ShellApp& app, bool show = false) {
+    if (!app.passiveHwnd || !app.state.shellVisible || app.state.fullscreenHidden) return;
+    const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : 0);
+    SetWindowPos(app.passiveHwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+}
+
+void keepPassiveOnTop(ShellApp& app) {
+    if (app.passiveHwnd && IsWindowVisible(app.passiveHwnd)) {
+        raisePassiveTopmost(app, false);
+    }
+}
+
 void showOsdInternal(ShellApp& app, OsdKind kind, float value01, bool muted = false) {
     if (!app.state.config.osdEnabled) return;
     app.state.osd.kind = kind;
@@ -981,9 +994,9 @@ void showOsdInternal(ShellApp& app, OsdKind kind, float value01, bool muted = fa
     app.state.osd.hideAtMs = nowMs() + static_cast<uint64_t>(std::clamp(app.state.config.osdDurationMs, 400, 6000));
     app.dirtyPassive = true;
     app.animating = true;
-    if (app.passiveHwnd && app.state.shellVisible && !app.state.fullscreenHidden) {
-        ShowWindow(app.passiveHwnd, SW_SHOWNA);
-    }
+    // Always re-raise passiveHwnd to HWND_TOPMOST (even when already visible for a toast or prior OSD)
+    // so the volume/brightness/tiling OSD reliably appears above apps, dock, dashboard, and drawers.
+    raisePassiveTopmost(app, true);
 }
 
 // ============================================================================
@@ -1144,6 +1157,7 @@ void focusBarZone(ShellApp& app, int zone) {
     ShowWindow(app.barHwnd, SW_SHOW);
     SetForegroundWindow(app.barHwnd);
     SetFocus(app.barHwnd);
+    keepPassiveOnTop(app);
     app.dirtyBar = true;
     app.animating = true;
 }
@@ -1391,6 +1405,7 @@ void openDrawer(ShellApp& app, DrawerId id) {
     int h = std::max(1, static_cast<int>(std::round(r.h)));
 
     SetWindowPos(app.drawerHwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    keepPassiveOnTop(app);
     app.drawerSurface.resize(w, h, app.state.dpiScale);
 
     if (id == DrawerId::AltTab) {
@@ -1494,6 +1509,9 @@ void resizeStaticSurfaces(ShellApp& app) {
         }
     }
 
+    if (canTopmost) {
+        keepPassiveOnTop(app);
+    }
     updateFullscreenState(app);
     markAllDirty(app);
 }
@@ -1616,6 +1634,7 @@ bool renderDrawer(ShellApp& app) {
                          static_cast<int>(std::round(desired.x)),
                          static_cast<int>(std::round(desired.y)),
                          w, h, SWP_NOACTIVATE);
+            keepPassiveOnTop(app);
             app.drawerSurface.resize(w, h, app.state.dpiScale);
         }
     }
@@ -1669,8 +1688,10 @@ bool renderPassive(ShellApp& app) {
         app.lastPassiveToast = tb;
     }
 
-    if (app.passiveHwnd && !IsWindowVisible(app.passiveHwnd)) {
-        ShowWindow(app.passiveHwnd, SW_SHOWNA);
+    const bool isTopmost = app.passiveHwnd &&
+        ((GetWindowLongPtrW(app.passiveHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+    if (app.passiveHwnd && (!IsWindowVisible(app.passiveHwnd) || !isTopmost)) {
+        raisePassiveTopmost(app, true);
     }
 
     RenderCtx* ctx = app.passiveSurface.beginDraw(Color::transparent());
@@ -1750,6 +1771,7 @@ void setDockReveal(ShellApp& app, bool show) {
             int w = std::max(1, static_cast<int>(std::round(b.w)));
             int h = std::max(1, static_cast<int>(std::round(b.h)));
             SetWindowPos(app.dockHwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            keepPassiveOnTop(app);
             app.dockSurface.resize(w, h, app.state.dpiScale);
             updateDockRegion(app, b, true);
         }
@@ -1787,6 +1809,7 @@ bool renderDock(ShellApp& app) {
                      static_cast<int>(std::round(b.x)),
                      static_cast<int>(std::round(b.y)),
                      w, h, SWP_NOACTIVATE);
+        keepPassiveOnTop(app);
         app.dockSurface.resize(w, h, app.state.dpiScale);
         resized = true;
     }
@@ -1795,6 +1818,7 @@ bool renderDock(ShellApp& app) {
 
     if (!IsWindowVisible(app.dockHwnd)) {
         ShowWindow(app.dockHwnd, SW_SHOWNA);
+        keepPassiveOnTop(app);
     }
 
     RenderCtx* ctx = app.dockSurface.beginDraw(Color::transparent());
@@ -1850,6 +1874,7 @@ void setDashReveal(ShellApp& app, bool show) {
             int w = std::max(1, static_cast<int>(std::round(b.w)));
             int h = std::max(1, static_cast<int>(std::round(b.h)));
             SetWindowPos(app.dashHwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            keepPassiveOnTop(app);
             app.lastDashX = x;
             app.lastDashY = y;
             app.dashSurface.resize(w, h, app.state.dpiScale);
@@ -1891,6 +1916,7 @@ bool renderDash(ShellApp& app) {
     const bool posChanged = (x != app.lastDashX || y != app.lastDashY);
     if (sizeChanged || posChanged) {
         SetWindowPos(app.dashHwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        keepPassiveOnTop(app);
         app.lastDashX = x;
         app.lastDashY = y;
         if (sizeChanged) {
@@ -1902,6 +1928,7 @@ bool renderDash(ShellApp& app) {
 
     if (!IsWindowVisible(app.dashHwnd)) {
         ShowWindow(app.dashHwnd, SW_SHOWNA);
+        keepPassiveOnTop(app);
     }
 
     RenderCtx* ctx = app.dashSurface.beginDraw(Color::transparent());
@@ -3671,7 +3698,20 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     if (app.remoteWinTapMsg != 0 && msg == app.remoteWinTapMsg) {
-        if (app.state.taskbarHidden) {
+        if (app.state.config.diagnosticsLog) {
+            wchar_t dbg[128]{};
+            swprintf_s(dbg, L"[WinLite++] WinLitePP_RemoteWinTap received (source=%llu, taskbarHidden=%d, fsHidden=%d)\r\n",
+                       static_cast<unsigned long long>(wp),
+                       app.state.taskbarHidden ? 1 : 0,
+                       app.state.fullscreenHidden ? 1 : 0);
+            OutputDebugStringW(dbg);
+        }
+        if (app.state.taskbarHidden || app.state.config.suppressWinShellKeys) {
+            const uint64_t now = nowMs();
+            if (app.lastWinTapMs != 0 && (now - app.lastWinTapMs) < 100) {
+                return 0;
+            }
+            app.lastWinTapMs = now;
             enforceTaskbarIfActive(app);
             if (!app.state.fullscreenHidden) {
                 toggleDrawer(app, DrawerId::Launcher);
@@ -3919,6 +3959,11 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_WIN_TAP:
             if (app.state.taskbarHidden || app.state.config.suppressWinShellKeys) {
+                const uint64_t now = nowMs();
+                if (app.lastWinTapMs != 0 && (now - app.lastWinTapMs) < 100) {
+                    return 0;
+                }
+                app.lastWinTapMs = now;
                 enforceTaskbarIfActive(app);
                 toggleDrawer(app, DrawerId::Launcher);
             }

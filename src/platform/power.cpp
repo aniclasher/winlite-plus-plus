@@ -166,6 +166,7 @@ struct TaskbarHookShm {
     volatile LONG suppressTaskbar;
     volatile LONG unloadFlag;
     volatile DWORD hostPid;
+    volatile LONG diagnosticsLog;
 };
 
 std::wstring getSiblingPath(const wchar_t* filename) {
@@ -186,6 +187,45 @@ std::vector<HWND> collectTrayWindows() {
         out.push_back(hSec);
     }
     return out;
+}
+
+void pushHookTargetIfExplorer(std::vector<HWND>& out, HWND hw, DWORD explorerPid) {
+    if (!hw || explorerPid == 0) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hw, &pid);
+    if (pid != explorerPid) return;
+    if (std::find(out.begin(), out.end(), hw) == out.end()) {
+        out.push_back(hw);
+    }
+}
+
+struct HookTargets {
+    std::vector<HWND> trayWindows;     // Shell_TrayWnd / Shell_SecondaryTrayWnd (hide + subclass)
+    std::vector<HWND> subclassWindows; // trayWindows + Progman (WH_CALLWNDPROC + subclass)
+    std::vector<HWND> allHookWindows;  // subclassWindows + ApplicationManager_DesktopShellWindow (WH_GETMESSAGE)
+};
+
+// Collects Explorer UI windows strictly matching explorerPid so we never hook or
+// subclass unrelated processes, and never hide/clip Progman or AppManager.
+HookTargets collectHookTargets(DWORD explorerPid) {
+    HookTargets targets;
+    for (HWND hw : collectTrayWindows()) {
+        pushHookTargetIfExplorer(targets.trayWindows, hw, explorerPid);
+        pushHookTargetIfExplorer(targets.subclassWindows, hw, explorerPid);
+        pushHookTargetIfExplorer(targets.allHookWindows, hw, explorerPid);
+    }
+
+    HWND hProgman = FindWindowW(L"Progman", nullptr);
+    if (!hProgman) {
+        hProgman = GetShellWindow();
+    }
+    pushHookTargetIfExplorer(targets.subclassWindows, hProgman, explorerPid);
+    pushHookTargetIfExplorer(targets.allHookWindows, hProgman, explorerPid);
+
+    HWND hAppMgr = FindWindowW(L"ApplicationManager_DesktopShellWindow", nullptr);
+    pushHookTargetIfExplorer(targets.allHookWindows, hAppMgr, explorerPid);
+
+    return targets;
 }
 
 bool createSecurityDescriptor(const wchar_t* sddl, SECURITY_ATTRIBUTES& sa, PSECURITY_DESCRIPTOR& outSd) {
@@ -371,10 +411,14 @@ void PowerService::setHookDllEnabled(bool enabled) {
 
 void PowerService::setDiagnosticsLog(bool enabled) {
     diagnosticsLog_ = enabled;
+    if (hookShmPtr_) {
+        auto* shm = static_cast<TaskbarHookShm*>(hookShmPtr_);
+        InterlockedExchange(&shm->diagnosticsLog, enabled ? 1 : 0);
+    }
     if (enabled) {
         diagLog(L"Diagnostics logging enabled (elevated=" +
                 std::wstring(isProcessElevatedLocal() ? L"true" : L"false") +
-                L", hookActive=" + std::wstring(!trayHooks_.empty() ? L"true" : L"false") + L")");
+                L", hookActive=" + std::wstring(isTaskbarHookActive() ? L"true" : L"false") + L")");
     }
 }
 
@@ -442,16 +486,30 @@ bool PowerService::installExplorerHook() {
     GetWindowThreadProcessId(trays[0], &explorerPid);
     if (explorerPid == 0) return false;
 
-    std::vector<DWORD> tids;
-    for (HWND hw : trays) {
+    HookTargets targets = collectHookTargets(explorerPid);
+    if (targets.trayWindows.empty()) {
+        diagLog(L"installExplorerHook: no explorer tray windows matched pid");
+        return false;
+    }
+
+    std::vector<DWORD> callWndTids;
+    for (HWND hw : targets.subclassWindows) {
         DWORD tid = GetWindowThreadProcessId(hw, nullptr);
-        if (tid != 0 && std::find(tids.begin(), tids.end(), tid) == tids.end()) {
-            tids.push_back(tid);
+        if (tid != 0 && std::find(callWndTids.begin(), callWndTids.end(), tid) == callWndTids.end()) {
+            callWndTids.push_back(tid);
         }
     }
 
-    const bool sameExplorer = (!trayHooks_.empty() && hookedExplorerPid_ == explorerPid);
-    if (!sameExplorer && !trayHooks_.empty()) {
+    std::vector<DWORD> getMsgTids;
+    for (HWND hw : targets.allHookWindows) {
+        DWORD tid = GetWindowThreadProcessId(hw, nullptr);
+        if (tid != 0 && std::find(getMsgTids.begin(), getMsgTids.end(), tid) == getMsgTids.end()) {
+            getMsgTids.push_back(tid);
+        }
+    }
+
+    const bool sameExplorer = (isTaskbarHookActive() && hookedExplorerPid_ == explorerPid);
+    if (!sameExplorer && isTaskbarHookActive()) {
         removeExplorerHook(false);
     }
 
@@ -494,6 +552,7 @@ bool PowerService::installExplorerHook() {
     shm->hostPid = GetCurrentProcessId();
     InterlockedExchange(&shm->unloadFlag, 0);
     InterlockedExchange(&shm->suppressTaskbar, 1);
+    InterlockedExchange(&shm->diagnosticsLog, diagnosticsLog_ ? 1 : 0);
 
     if (!hookDll_) {
         std::wstring dllPath = getSiblingPath(kHookDllName);
@@ -512,31 +571,54 @@ bool PowerService::installExplorerHook() {
         }
     }
 
-    FARPROC rawProc = GetProcAddress(hookDll_, "WinLiteTaskbarCallWndProc");
-    HOOKPROC proc = nullptr;
-    std::memcpy(&proc, &rawProc, sizeof(proc));
-    if (!proc) {
+    FARPROC rawCallWnd = GetProcAddress(hookDll_, "WinLiteTaskbarCallWndProc");
+    HOOKPROC callWndProc = nullptr;
+    std::memcpy(&callWndProc, &rawCallWnd, sizeof(callWndProc));
+    if (!callWndProc) {
         diagLog(L"GetProcAddress(WinLiteTaskbarCallWndProc) failed err=" + std::to_wstring(GetLastError()));
         failedExplorerPid_ = explorerPid;
         hookRetryAfterTick_ = GetTickCount64() + kHookRetryCooldownMs;
         return false;
     }
 
-    for (DWORD tid : tids) {
+    FARPROC rawGetMsg = GetProcAddress(hookDll_, "WinLiteTaskbarGetMsgProc");
+    HOOKPROC getMsgProc = nullptr;
+    std::memcpy(&getMsgProc, &rawGetMsg, sizeof(getMsgProc));
+    if (!getMsgProc) {
+        diagLog(L"GetProcAddress(WinLiteTaskbarGetMsgProc) failed err=" + std::to_wstring(GetLastError()));
+    }
+
+    for (DWORD tid : callWndTids) {
         if (std::find(hookedTids_.begin(), hookedTids_.end(), tid) != hookedTids_.end()) {
             continue;
         }
-        HHOOK hk = SetWindowsHookExW(WH_CALLWNDPROC, proc, hookDll_, tid);
+        HHOOK hk = SetWindowsHookExW(WH_CALLWNDPROC, callWndProc, hookDll_, tid);
         if (hk) {
             trayHooks_.push_back(hk);
             hookedTids_.push_back(tid);
         } else {
-            diagLog(L"SetWindowsHookExW failed tid=" + std::to_wstring(tid) +
+            diagLog(L"SetWindowsHookExW(WH_CALLWNDPROC) failed tid=" + std::to_wstring(tid) +
                     L" err=" + std::to_wstring(GetLastError()));
         }
     }
 
-    if (trayHooks_.empty()) {
+    if (getMsgProc) {
+        for (DWORD tid : getMsgTids) {
+            if (std::find(hookedGetMsgTids_.begin(), hookedGetMsgTids_.end(), tid) != hookedGetMsgTids_.end()) {
+                continue;
+            }
+            HHOOK hk = SetWindowsHookExW(WH_GETMESSAGE, getMsgProc, hookDll_, tid);
+            if (hk) {
+                getMsgHooks_.push_back(hk);
+                hookedGetMsgTids_.push_back(tid);
+            } else {
+                diagLog(L"SetWindowsHookExW(WH_GETMESSAGE) failed tid=" + std::to_wstring(tid) +
+                        L" err=" + std::to_wstring(GetLastError()));
+            }
+        }
+    }
+
+    if (!isTaskbarHookActive()) {
         failedExplorerPid_ = explorerPid;
         hookRetryAfterTick_ = GetTickCount64() + kHookRetryCooldownMs;
         return false;
@@ -546,8 +628,9 @@ bool PowerService::installExplorerHook() {
     failedExplorerPid_ = 0;
     hookRetryAfterTick_ = 0;
 
-    // Trigger synchronous subclass installation on Explorer's UI thread for every taskbar window.
-    for (HWND hw : trays) {
+    // Trigger synchronous subclass installation on Explorer's UI threads for every
+    // tray window (hide + SC_TASKLIST + Win10 IImmersiveLauncher10RS) and Progman (sent SC_TASKLIST only).
+    for (HWND hw : targets.subclassWindows) {
         DWORD_PTR res = 0;
         LRESULT sent = SendMessageTimeoutW(hw, hookCmdMsg_, 1, 0,
                                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &res);
@@ -556,7 +639,9 @@ bool PowerService::installExplorerHook() {
         }
     }
     diagLog(L"Explorer hook active pid=" + std::to_wstring(explorerPid) +
-            L" trays=" + std::to_wstring(trays.size()));
+            L" trays=" + std::to_wstring(targets.trayWindows.size()) +
+            L" callWndTids=" + std::to_wstring(hookedTids_.size()) +
+            L" getMsgTids=" + std::to_wstring(hookedGetMsgTids_.size()));
     return true;
 }
 
@@ -565,6 +650,7 @@ void PowerService::updateExplorerHookState(bool suppress) {
     auto* shm = static_cast<TaskbarHookShm*>(hookShmPtr_);
     InterlockedExchange(&shm->unloadFlag, 0);
     InterlockedExchange(&shm->suppressTaskbar, suppress ? 1 : 0);
+    InterlockedExchange(&shm->diagnosticsLog, diagnosticsLog_ ? 1 : 0);
 
     if (hookCmdMsg_ != 0 && !trayHooks_.empty()) {
         for (HWND hw : collectTrayWindows()) {
@@ -583,12 +669,31 @@ void PowerService::removeExplorerHook(bool restoreVisible) {
     }
 
     if (hookCmdMsg_ != 0 && !trayHooks_.empty()) {
-        for (HWND hw : collectTrayWindows()) {
-            DWORD_PTR res = 0;
-            SendMessageTimeoutW(hw, hookCmdMsg_, 2, restoreVisible ? 1 : 0,
-                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+        DWORD pid = hookedExplorerPid_;
+        if (pid == 0) {
+            auto trays = collectTrayWindows();
+            if (!trays.empty()) {
+                GetWindowThreadProcessId(trays[0], &pid);
+            }
+        }
+        if (pid != 0) {
+            HookTargets targets = collectHookTargets(pid);
+            // Tear down subclasses AND restore ShowStartView vtable slot synchronously
+            // before unhooking so Explorer never jumps into unmapped code.
+            for (HWND hw : targets.subclassWindows) {
+                const bool isTray = isTaskbarClassHwnd(hw);
+                DWORD_PTR res = 0;
+                SendMessageTimeoutW(hw, hookCmdMsg_, 2, (isTray && restoreVisible) ? 1 : 0,
+                                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+            }
         }
     }
+
+    for (HHOOK hk : getMsgHooks_) {
+        if (hk) UnhookWindowsHookEx(hk);
+    }
+    getMsgHooks_.clear();
+    hookedGetMsgTids_.clear();
 
     for (HHOOK hk : trayHooks_) {
         if (hk) UnhookWindowsHookEx(hk);
@@ -711,11 +816,23 @@ void PowerService::enforceTaskbarHidden() {
         GetWindowThreadProcessId(trays[0], &explorerPid);
 
         bool missingTid = false;
-        for (HWND hw : trays) {
-            DWORD tid = GetWindowThreadProcessId(hw, nullptr);
-            if (tid != 0 && std::find(hookedTids_.begin(), hookedTids_.end(), tid) == hookedTids_.end()) {
-                missingTid = true;
-                break;
+        if (explorerPid != 0) {
+            HookTargets targets = collectHookTargets(explorerPid);
+            for (HWND hw : targets.subclassWindows) {
+                DWORD tid = GetWindowThreadProcessId(hw, nullptr);
+                if (tid != 0 && std::find(hookedTids_.begin(), hookedTids_.end(), tid) == hookedTids_.end()) {
+                    missingTid = true;
+                    break;
+                }
+            }
+            if (!missingTid) {
+                for (HWND hw : targets.allHookWindows) {
+                    DWORD tid = GetWindowThreadProcessId(hw, nullptr);
+                    if (tid != 0 && std::find(hookedGetMsgTids_.begin(), hookedGetMsgTids_.end(), tid) == hookedGetMsgTids_.end()) {
+                        missingTid = true;
+                        break;
+                    }
+                }
             }
         }
 
@@ -727,6 +844,7 @@ void PowerService::enforceTaskbarHidden() {
             auto* shm = static_cast<TaskbarHookShm*>(hookShmPtr_);
             InterlockedExchange(&shm->suppressTaskbar, 1);
             InterlockedExchange(&shm->unloadFlag, 0);
+            InterlockedExchange(&shm->diagnosticsLog, diagnosticsLog_ ? 1 : 0);
         }
     }
 
@@ -747,7 +865,7 @@ void PowerService::enforceTaskbarHidden() {
 
 void PowerService::restoreTaskbar() {
     if (!taskbarHidden_ && !savedState_ && !savedAppBarState_ &&
-        trayHooks_.empty() && !showHook_ && !locHook_) {
+        trayHooks_.empty() && getMsgHooks_.empty() && !showHook_ && !locHook_) {
         return;
     }
     const bool shouldRestore = origPrimaryVis_ && (taskbarHidden_ || savedState_);

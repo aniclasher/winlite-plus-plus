@@ -215,6 +215,40 @@ Section "${APP_NAME} (required)" SecCore
 
   SetOutPath "$INSTDIR"
   File "${EXE_PATH}"
+
+  ; Clean up stale renamed-aside hook DLLs from earlier upgrades.
+  Delete "$INSTDIR\${APP_HOOK_DLL}.old"
+  Delete "$INSTDIR\${APP_HOOK_DLL}.*.old"
+
+  ; If Explorer still holds winlite-pp-hook.dll mapped lazily after unhook,
+  ; NTFS allows renaming the mapped file aside so the new DLL can be written.
+  ${If} ${FileExists} "$INSTDIR\${APP_HOOK_DLL}"
+    ClearErrors
+    Delete "$INSTDIR\${APP_HOOK_DLL}"
+    ${If} ${FileExists} "$INSTDIR\${APP_HOOK_DLL}"
+      System::Call 'kernel32::GetTickCount() i .r0'
+      StrCpy $2 0
+      ${Do}
+        ${If} $2 == 0
+          StrCpy $3 "${APP_HOOK_DLL}.$0.old"
+        ${Else}
+          StrCpy $3 "${APP_HOOK_DLL}.$0-$2.old"
+        ${EndIf}
+        StrCpy $1 "$INSTDIR\$3"
+        ${IfNot} ${FileExists} "$1"
+          ${Break}
+        ${EndIf}
+        IntOp $2 $2 + 1
+      ${Loop}
+      DetailPrint "${APP_HOOK_DLL} is still in use; renaming aside to $3..."
+      ClearErrors
+      Rename "$INSTDIR\${APP_HOOK_DLL}" "$1"
+      ${IfNot} ${Errors}
+        Delete /REBOOTOK "$1"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
   File "${HOOK_DLL_PATH}"
   File "${SOURCE_DIR}\README.md"
 
