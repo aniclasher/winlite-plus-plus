@@ -508,6 +508,8 @@ struct ShellApp {
     // Toggle race guard when clicking Bar icon closes Drawer via WA_INACTIVE
     uint64_t lastDeactivateMs = 0;
     DrawerId lastDeactivateDrawer = DrawerId::None;
+    uint64_t lastDrawerOpenMs = 0;
+    bool openingDrawer = false;
     HWND lastAltTabPrevFg = nullptr;
 
     // Edge trigger dwell & bottom-edge Launcher auto-hide state
@@ -1711,6 +1713,13 @@ void openDrawer(ShellApp& app, DrawerId id) {
     int w = std::max(1, static_cast<int>(std::round(r.w)));
     int h = std::max(1, static_cast<int>(std::round(r.h)));
 
+    struct OpeningGuard {
+        bool& flag;
+        explicit OpeningGuard(bool& f) : flag(f) { flag = true; }
+        ~OpeningGuard() { flag = false; }
+    } openingGuard(app.openingDrawer);
+    app.lastDrawerOpenMs = nowMs();
+
     SetWindowPos(app.drawerHwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
     if (app.state.config.diagnosticsLog && id == DrawerId::AltTab) {
         wchar_t dbg[192]{};
@@ -1730,6 +1739,10 @@ void openDrawer(ShellApp& app, DrawerId id) {
 
     if (mod->wantsFocus()) {
         focusDrawerWindow(app.drawerHwnd);
+    }
+    // Defensive: guarantee drawer stays visible if Win32/DXGI cleared WS_VISIBLE during focus handoff.
+    if (app.state.activeDrawer != DrawerId::None && app.drawerHwnd && !IsWindowVisible(app.drawerHwnd)) {
+        SetWindowPos(app.drawerHwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
     }
     if (app.state.config.diagnosticsLog && id == DrawerId::AltTab) {
         wchar_t dbg[128]{};
@@ -3943,10 +3956,26 @@ LRESULT CALLBACK DrawerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE && app.state.activeDrawer != DrawerId::None) {
+                const HWND newFg = reinterpret_cast<HWND>(lp);
+                const HWND curFg = GetForegroundWindow();
+                const uint64_t ageMs = nowMs() - app.lastDrawerOpenMs;
+                const bool spurious = app.openingDrawer ||
+                                      (newFg == hwnd) ||
+                                      (curFg == hwnd && (newFg == nullptr || ageMs < 150));
+                if (spurious) {
+                    if (app.state.config.diagnosticsLog && app.state.activeDrawer == DrawerId::AltTab) {
+                        wchar_t dbg[192]{};
+                        swprintf_s(dbg, L"[WinLite++ AltTab] Ignored spurious WA_INACTIVE opening=%d newFg=0x%p curFg=0x%p age=%llums\r\n",
+                                   app.openingDrawer ? 1 : 0, newFg, curFg,
+                                   static_cast<unsigned long long>(ageMs));
+                        logAltTabDiag(app, dbg);
+                    }
+                    return 0;
+                }
                 if (app.state.config.diagnosticsLog && app.state.activeDrawer == DrawerId::AltTab) {
                     wchar_t dbg[128]{};
                     swprintf_s(dbg, L"[WinLite++ AltTab] DrawerWndProc WM_ACTIVATE(WA_INACTIVE) newFg=0x%p\r\n",
-                               reinterpret_cast<HWND>(lp));
+                               newFg);
                     logAltTabDiag(app, dbg);
                 }
                 app.lastDeactivateMs = nowMs();
