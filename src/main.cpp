@@ -19,6 +19,7 @@
 #include "platform/apps.hpp"
 #include "platform/audio.hpp"
 #include "platform/media.hpp"
+#include "platform/notifications.hpp"
 #include "platform/power.hpp"
 #include "platform/sysinfo.hpp"
 #include "platform/tray.hpp"
@@ -86,6 +87,7 @@ constexpr UINT WM_APP_WM_STATE         = WM_APP + 17;
 constexpr UINT WM_APP_TILING_TOGGLE    = WM_APP + 18;
 constexpr UINT WM_APP_DESKTOP_SWITCH   = WM_APP + 19;
 constexpr UINT WM_APP_APPS_CHANGED     = WM_APP + 20;
+constexpr UINT WM_APP_WINDOWS_NOTIF    = WM_APP + 21;
 
 constexpr int kHotkeyLauncher        = 101;
 constexpr int kHotkeyDashboard       = 102;
@@ -456,6 +458,7 @@ struct ShellApp {
     PowerService power;
     MediaService media;
     WeatherService weather;
+    WindowsNotificationService winNotifs;
     TrayService tray;
 
     // UI modules
@@ -505,6 +508,7 @@ struct ShellApp {
     // Toggle race guard when clicking Bar icon closes Drawer via WA_INACTIVE
     uint64_t lastDeactivateMs = 0;
     DrawerId lastDeactivateDrawer = DrawerId::None;
+    HWND lastAltTabPrevFg = nullptr;
 
     // Edge trigger dwell & bottom-edge Launcher auto-hide state
     DrawerId edgeHoverTarget = DrawerId::None;
@@ -1470,6 +1474,17 @@ bool focusDrawerWindow(HWND hwnd) {
 void openDrawer(ShellApp& app, DrawerId id);
 
 void handleAltTabStep(ShellApp& app, int delta, bool sticky, bool fromRemoteHook) {
+    if (app.state.config.diagnosticsLog) {
+        wchar_t dbg[192]{};
+        swprintf_s(dbg, L"[WinLite++ AltTab] step delta=%d sticky=%d remote=%d activeDrawer=%d vis=%d fg=0x%p altHook=%d altAsync=%d\r\n",
+                   delta, sticky ? 1 : 0, fromRemoteHook ? 1 : 0,
+                   static_cast<int>(app.state.activeDrawer),
+                   (app.drawerHwnd && IsWindowVisible(app.drawerHwnd)) ? 1 : 0,
+                   GetForegroundWindow(),
+                   g_hookAltDown.load(std::memory_order_relaxed) ? 1 : 0,
+                   ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ? 1 : 0);
+        OutputDebugStringW(dbg);
+    }
     if (sticky) g_hookAltTabSticky.store(true, std::memory_order_relaxed);
     if (app.state.activeDrawer != DrawerId::AltTab) {
         g_hookAltTabSticky.store(sticky, std::memory_order_relaxed);
@@ -1500,6 +1515,11 @@ void handleAltTabStep(ShellApp& app, int delta, bool sticky, bool fromRemoteHook
             }
         }
     } else {
+        // Ensure drawer window is actually visible if it somehow got hidden while AltTab remained active.
+        if (app.drawerHwnd && !IsWindowVisible(app.drawerHwnd)) {
+            SetWindowPos(app.drawerHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        }
         app.altTab.stepSelection(delta, app.state);
     }
     app.dirtyDrawer = true;
@@ -1530,7 +1550,29 @@ void closeActiveDrawer(ShellApp& app) {
     app.activeDrawerRect = {};
     app.filletAnim.to(0.0f, AnimCurve::ExpressiveFastEffects, app.state.config.animScale);
 
+    HWND restoreAltTabFg = nullptr;
+    if (prev == DrawerId::AltTab) {
+        if (app.state.fullscreenHidden && app.drawerHwnd &&
+            GetForegroundWindow() == app.drawerHwnd &&
+            app.lastAltTabPrevFg && IsWindow(app.lastAltTabPrevFg)) {
+            restoreAltTabFg = app.lastAltTabPrevFg;
+        }
+        app.lastAltTabPrevFg = nullptr;
+    }
+
+    // Restore foreground to the fullscreen window BEFORE hiding drawerHwnd so Windows
+    // preserves foreground permission and updateFullscreenState never falsely unhides the bar.
+    if (restoreAltTabFg) {
+        SetForegroundWindow(restoreAltTabFg);
+    }
+
     if (app.drawerHwnd) {
+        if (app.state.config.diagnosticsLog && prev == DrawerId::AltTab) {
+            wchar_t dbg[128]{};
+            swprintf_s(dbg, L"[WinLite++ AltTab] closeActiveDrawer fsHidden=%d fg=0x%p\r\n",
+                       app.state.fullscreenHidden ? 1 : 0, GetForegroundWindow());
+            OutputDebugStringW(dbg);
+        }
         if (app.state.fullscreenHidden) {
             SetWindowPos(app.drawerHwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW);
@@ -1594,6 +1636,10 @@ void openDrawer(ShellApp& app, DrawerId id) {
     }
 
     if (id == DrawerId::AltTab) {
+        HWND fg = GetForegroundWindow();
+        if (fg && fg != app.drawerHwnd) {
+            app.lastAltTabPrevFg = fg;
+        }
         app.state.windows = app.workspaces.enumerateWindows();
         syncDesktopNames(app);
     } else if (id == DrawerId::Tray) {
@@ -2343,7 +2389,8 @@ void dispatchAction(ShellApp& app, const Action& a) {
                     app.lastWeatherRefreshMs = nowMs();
                 }
             } else if (prevShowWeather) {
-                app.weather.stop();
+                app.winNotifs.stop();
+    app.weather.stop();
                 app.lastWeatherRefreshMs = 0;
                 app.state.weather = WeatherInfo{};
             }
@@ -2352,6 +2399,8 @@ void dispatchAction(ShellApp& app, const Action& a) {
             app.gfx.setFontConfig(app.state.config.fontSans, app.state.config.fontMono, app.state.config.fontIcon);
             app.power.setHookDllEnabled(app.state.config.enableTaskbarHookDll);
             app.power.setDiagnosticsLog(app.state.config.diagnosticsLog);
+            app.winNotifs.setCaptureEnabled(app.state.config.captureWindowsNotifications);
+            app.winNotifs.setSuppressNativeEnabled(app.state.config.suppressNativeNotifications);
             if (app.state.taskbarHidden) {
                 app.power.reinstallTaskbarHook();
                 enforceTaskbarIfActive(app);
@@ -2402,6 +2451,7 @@ void dispatchAction(ShellApp& app, const Action& a) {
             if (!target && a.intVal >= 0 && a.intVal < static_cast<int>(app.state.windows.size())) {
                 target = app.state.windows[a.intVal].hwnd;
             }
+            app.lastAltTabPrevFg = nullptr;
             closeActiveDrawer(app);
             if (target) {
                 app.workspaces.activateWindow(target);
@@ -3851,6 +3901,12 @@ LRESULT CALLBACK DrawerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE && app.state.activeDrawer != DrawerId::None) {
+                if (app.state.config.diagnosticsLog && app.state.activeDrawer == DrawerId::AltTab) {
+                    wchar_t dbg[128]{};
+                    swprintf_s(dbg, L"[WinLite++ AltTab] DrawerWndProc WM_ACTIVATE(WA_INACTIVE) newFg=0x%p\r\n",
+                               reinterpret_cast<HWND>(lp));
+                    OutputDebugStringW(dbg);
+                }
                 app.lastDeactivateMs = nowMs();
                 app.lastDeactivateDrawer = app.state.activeDrawer;
                 closeActiveDrawer(app);
@@ -4344,6 +4400,38 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_APP_WINDOWS_NOTIF: {
+            auto incoming = app.winNotifs.drainPending();
+            bool anyAdded = false;
+            for (auto& wn : incoming) {
+                if (wn.isInitialBacklog) {
+                    NotificationItem ni;
+                    ni.id = app.nextNotifId++;
+                    ni.app = std::move(wn.appName);
+                    ni.title = std::move(wn.title);
+                    ni.body = std::move(wn.body);
+                    ni.kind = ToastKind::Info;
+                    ni.timestampMs = wn.timestampMs;
+                    ni.read = true;
+                    app.state.notifications.insert(app.state.notifications.begin(), std::move(ni));
+                    if (app.state.notifications.size() > 40) {
+                        app.state.notifications.pop_back();
+                    }
+                    anyAdded = true;
+                } else {
+                    pushToastInternal(app, wn.title, wn.body, ToastKind::Info, 0, wn.appName);
+                }
+            }
+            if (anyAdded) {
+                app.dirtyBar = true;
+                if (app.state.activeDrawer == DrawerId::Notifications) {
+                    app.dirtyDrawer = true;
+                    app.animating = true;
+                }
+            }
+            return 0;
+        }
+
         case WM_APP_ALTTAB_STEP: {
             int delta = static_cast<int>(wp);
             bool sticky = (lp != 0);
@@ -4794,6 +4882,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
         app.state.weather = app.weather.getInfo();
     }
 
+    app.winNotifs.start(app.msgHwnd, WM_APP_WINDOWS_NOTIF,
+                        app.state.config.captureWindowsNotifications,
+                        app.state.config.suppressNativeNotifications);
+
     if (!args.empty()) {
         applyCliArgs(app, args);
     }
@@ -4924,6 +5016,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
         SetThreadExecutionState(ES_CONTINUOUS);
     }
 
+    app.winNotifs.stop();
     app.weather.stop();
     app.media.shutdown();
     app.tray.shutdown();

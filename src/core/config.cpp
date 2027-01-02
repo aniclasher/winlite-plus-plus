@@ -388,6 +388,8 @@ void applyJsonToConfig(const JsonValue& root, ShellConfig& cfg) {
     cfg.osdDurationMs           = std::clamp(static_cast<int>(root.getNum("osdDurationMs", cfg.osdDurationMs)), 400, 6000);
     cfg.toastsEnabled           = root.getBool("toastsEnabled", cfg.toastsEnabled);
     cfg.maxToasts               = std::clamp(static_cast<int>(root.getNum("maxToasts", cfg.maxToasts)), 1, 10);
+    cfg.captureWindowsNotifications = root.getBool("captureWindowsNotifications", cfg.captureWindowsNotifications);
+    cfg.suppressNativeNotifications = root.getBool("suppressNativeNotifications", cfg.suppressNativeNotifications);
 
     // Launcher & Session
     cfg.launcherMaxResults       = std::clamp(static_cast<int>(root.getNum("launcherMaxResults", cfg.launcherMaxResults)), 4, 32);
@@ -546,6 +548,8 @@ bool saveConfig(const ShellConfig& cfg, const std::wstring& customPath) {
     out << "  \"osdDurationMs\": " << cfg.osdDurationMs << ",\n";
     out << "  \"toastsEnabled\": " << (cfg.toastsEnabled ? "true" : "false") << ",\n";
     out << "  \"maxToasts\": " << cfg.maxToasts << ",\n";
+    out << "  \"captureWindowsNotifications\": " << (cfg.captureWindowsNotifications ? "true" : "false") << ",\n";
+    out << "  \"suppressNativeNotifications\": " << (cfg.suppressNativeNotifications ? "true" : "false") << ",\n";
     out << "  \"launcherMaxResults\": " << cfg.launcherMaxResults << ",\n";
     out << "  \"launcherShowMath\": " << (cfg.launcherShowMath ? "true" : "false") << ",\n";
     out << "  \"launcherShowCommands\": " << (cfg.launcherShowCommands ? "true" : "false") << ",\n";

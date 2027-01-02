@@ -90,6 +90,7 @@ add_executable(winlite-pp WIN32
     src/platform/apps.cpp
     src/platform/power.cpp
     src/platform/media.cpp
+    src/platform/notifications.cpp
     src/platform/tray.cpp
 
     # Bar & primary drawers [worker: bar-and-drawers-left]

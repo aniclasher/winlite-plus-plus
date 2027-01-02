@@ -285,7 +285,7 @@ void NotificationsModule::render(RenderCtx& ctx, const AppState& state) {
                      { L.listRect.x, cy + 42.0f, L.listRect.w, 22.0f },
                      14.0f, FontWeight::SemiBold, p.onSurface,
                      HAlign::Center, VAlign::Center, FontFamily::Sans, false, false);
-        ctx.drawText(L"Shell & Win+N notifications appear here",
+        ctx.drawText(L"Apps & system notifications appear here",
                      { L.listRect.x + 12.0f, cy + 64.0f, L.listRect.w - 24.0f, 18.0f },
                      11.2f, FontWeight::Regular, p.onSurfaceVariant.mulAlpha(0.78f),
                      HAlign::Center, VAlign::Center, FontFamily::Sans, true, false);

@@ -7,8 +7,8 @@
 #endif
 
 1 VERSIONINFO
-FILEVERSION 1,2,4,0
-PRODUCTVERSION 1,2,4,0
+FILEVERSION 1,2,5,0
+PRODUCTVERSION 1,2,5,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -21,11 +21,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "WinLite++"
             VALUE "FileDescription", "WinLite++ - Lightweight Native C++20 Windows Desktop Shell"
-            VALUE "FileVersion", "1.2.4.0"
+            VALUE "FileVersion", "1.2.5.0"
             VALUE "InternalName", "winlite-pp"
             VALUE "OriginalFilename", "winlite-pp.exe"
             VALUE "ProductName", "WinLite++"
-            VALUE "ProductVersion", "1.2.4.0"
+            VALUE "ProductVersion", "1.2.5.0"
         END
     END
     BLOCK "VarFileInfo"

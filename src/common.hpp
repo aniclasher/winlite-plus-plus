@@ -322,6 +322,8 @@ struct ShellConfig {
     int osdDurationMs              = 1600;   // 400..6000
     bool toastsEnabled             = true;
     int maxToasts                  = 4;      // 1..10
+    bool captureWindowsNotifications = true;
+    bool suppressNativeNotifications = true;
 
     // Launcher & Session
     int launcherMaxResults         = 12;     // 4..32
