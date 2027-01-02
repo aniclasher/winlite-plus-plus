@@ -1300,6 +1300,8 @@ void setBarNoActivate(ShellApp& app, bool noActivate) {
     SetWindowLongPtrW(app.barHwnd, GWL_EXSTYLE, ex);
 }
 
+void logAltTabDiag(const ShellApp& app, const wchar_t* line);
+
 void focusBarZone(ShellApp& app, int zone) {
     if (!app.barHwnd || app.state.fullscreenHidden) return;
     if (!app.state.shellVisible) {
@@ -1307,7 +1309,12 @@ void focusBarZone(ShellApp& app, int zone) {
     }
     if (app.state.activeDrawer != DrawerId::None) {
         app.state.activeDrawer = DrawerId::None;
-        if (app.drawerHwnd) ShowWindow(app.drawerHwnd, SW_HIDE);
+        if (app.drawerHwnd) {
+            if (app.state.config.diagnosticsLog && app.state.activeDrawer == DrawerId::AltTab) {
+                logAltTabDiag(app, L"[WinLite++ AltTab] focusBarZone hiding drawerHwnd\r\n");
+            }
+            ShowWindow(app.drawerHwnd, SW_HIDE);
+        }
     }
     app.bar.focusZone(zone);
     app.barKbFocusActive = true;
@@ -1349,6 +1356,9 @@ void updateWindowVisibility(ShellApp& app) {
         hideWin(app.barHwnd);
         if (!(app.state.shellVisible && app.state.fullscreenHidden &&
               app.state.activeDrawer == DrawerId::AltTab)) {
+            if (app.state.config.diagnosticsLog && app.state.activeDrawer == DrawerId::AltTab) {
+                logAltTabDiag(app, L"[WinLite++ AltTab] updateWindowVisibility hiding drawerHwnd\r\n");
+            }
             hideWin(app.drawerHwnd);
         }
         hideWin(app.passiveHwnd);
@@ -1473,6 +1483,11 @@ bool focusDrawerWindow(HWND hwnd) {
 
 void openDrawer(ShellApp& app, DrawerId id);
 
+void logAltTabDiag(const ShellApp& app, const wchar_t* line) {
+    if (!app.state.config.diagnosticsLog || !line) return;
+    OutputDebugStringW(line);
+}
+
 void handleAltTabStep(ShellApp& app, int delta, bool sticky, bool fromRemoteHook) {
     if (app.state.config.diagnosticsLog) {
         wchar_t dbg[192]{};
@@ -1483,7 +1498,7 @@ void handleAltTabStep(ShellApp& app, int delta, bool sticky, bool fromRemoteHook
                    GetForegroundWindow(),
                    g_hookAltDown.load(std::memory_order_relaxed) ? 1 : 0,
                    ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ? 1 : 0);
-        OutputDebugStringW(dbg);
+        logAltTabDiag(app, dbg);
     }
     if (sticky) g_hookAltTabSticky.store(true, std::memory_order_relaxed);
     if (app.state.activeDrawer != DrawerId::AltTab) {
@@ -1571,7 +1586,7 @@ void closeActiveDrawer(ShellApp& app) {
             wchar_t dbg[128]{};
             swprintf_s(dbg, L"[WinLite++ AltTab] closeActiveDrawer fsHidden=%d fg=0x%p\r\n",
                        app.state.fullscreenHidden ? 1 : 0, GetForegroundWindow());
-            OutputDebugStringW(dbg);
+            logAltTabDiag(app, dbg);
         }
         if (app.state.fullscreenHidden) {
             SetWindowPos(app.drawerHwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
@@ -1697,6 +1712,12 @@ void openDrawer(ShellApp& app, DrawerId id) {
     int h = std::max(1, static_cast<int>(std::round(r.h)));
 
     SetWindowPos(app.drawerHwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    if (app.state.config.diagnosticsLog && id == DrawerId::AltTab) {
+        wchar_t dbg[192]{};
+        swprintf_s(dbg, L"[WinLite++ AltTab] openDrawer afterSWP vis=%d fg=0x%p rect=(%d,%d,%d,%d) err=%lu\r\n",
+                   IsWindowVisible(app.drawerHwnd) ? 1 : 0, GetForegroundWindow(), x, y, w, h, GetLastError());
+        logAltTabDiag(app, dbg);
+    }
     keepPassiveOnTop(app);
     app.drawerSurface.resize(w, h, app.state.dpiScale);
 
@@ -1709,6 +1730,12 @@ void openDrawer(ShellApp& app, DrawerId id) {
 
     if (mod->wantsFocus()) {
         focusDrawerWindow(app.drawerHwnd);
+    }
+    if (app.state.config.diagnosticsLog && id == DrawerId::AltTab) {
+        wchar_t dbg[128]{};
+        swprintf_s(dbg, L"[WinLite++ AltTab] openDrawer end vis=%d fg=0x%p\r\n",
+                   IsWindowVisible(app.drawerHwnd) ? 1 : 0, GetForegroundWindow());
+        logAltTabDiag(app, dbg);
     }
 
     app.dirtyFrame = true;
@@ -1899,6 +1926,12 @@ bool renderDrawer(ShellApp& app) {
     const bool allowFullscreenAltTab =
         (app.state.activeDrawer == DrawerId::AltTab && app.state.shellVisible);
     if (!app.state.shellVisible || (app.state.fullscreenHidden && !allowFullscreenAltTab)) {
+        if (app.state.config.diagnosticsLog && app.state.activeDrawer == DrawerId::AltTab) {
+            wchar_t dbg[128]{};
+            swprintf_s(dbg, L"[WinLite++ AltTab] renderDrawer hiding shellVis=%d fsHidden=%d\r\n",
+                       app.state.shellVisible ? 1 : 0, app.state.fullscreenHidden ? 1 : 0);
+            logAltTabDiag(app, dbg);
+        }
         if (app.drawerHwnd && IsWindowVisible(app.drawerHwnd)) {
             ShowWindow(app.drawerHwnd, SW_HIDE);
         }
@@ -3899,13 +3932,22 @@ LRESULT CALLBACK DrawerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CAPTURECHANGED:
             return 0;
 
+        case WM_SHOWWINDOW:
+            if (app.state.config.diagnosticsLog) {
+                wchar_t dbg[128]{};
+                swprintf_s(dbg, L"[WinLite++ AltTab] DrawerWndProc WM_SHOWWINDOW show=%d status=%lld activeDrawer=%d\r\n",
+                           wp ? 1 : 0, static_cast<long long>(lp), static_cast<int>(app.state.activeDrawer));
+                logAltTabDiag(app, dbg);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE && app.state.activeDrawer != DrawerId::None) {
                 if (app.state.config.diagnosticsLog && app.state.activeDrawer == DrawerId::AltTab) {
                     wchar_t dbg[128]{};
                     swprintf_s(dbg, L"[WinLite++ AltTab] DrawerWndProc WM_ACTIVATE(WA_INACTIVE) newFg=0x%p\r\n",
                                reinterpret_cast<HWND>(lp));
-                    OutputDebugStringW(dbg);
+                    logAltTabDiag(app, dbg);
                 }
                 app.lastDeactivateMs = nowMs();
                 app.lastDeactivateDrawer = app.state.activeDrawer;
@@ -4133,9 +4175,9 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const UINT source = HIWORD(lp);
         if (app.state.config.diagnosticsLog) {
             wchar_t dbg[160]{};
-            swprintf_s(dbg, L"[WinLite++] WinLitePP_RemoteAltTab received (delta=%d, sticky=%d, source=%u, fsHidden=%d)\r\n",
+            swprintf_s(dbg, L"[WinLite++ AltTab] WinLitePP_RemoteAltTab received (delta=%d, sticky=%d, source=%u, fsHidden=%d)\r\n",
                        delta, sticky ? 1 : 0, source, app.state.fullscreenHidden ? 1 : 0);
-            OutputDebugStringW(dbg);
+            logAltTabDiag(app, dbg);
         }
         if (app.state.config.customAltTab) {
             handleAltTabStep(app, delta, sticky, true);
@@ -4440,12 +4482,26 @@ LRESULT CALLBACK MsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_APP_ALTTAB_COMMIT:
+            if (app.state.config.diagnosticsLog) {
+                wchar_t dbg[128]{};
+                swprintf_s(dbg, L"[WinLite++ AltTab] WM_APP_ALTTAB_COMMIT activeDrawer=%d vis=%d altAsync=%d\r\n",
+                           static_cast<int>(app.state.activeDrawer),
+                           (app.drawerHwnd && IsWindowVisible(app.drawerHwnd)) ? 1 : 0,
+                           ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) ? 1 : 0);
+                logAltTabDiag(app, dbg);
+            }
             if (app.state.activeDrawer == DrawerId::AltTab) {
                 app.altTab.commitSelection(app.state);
             }
             return 0;
 
         case WM_APP_ALTTAB_CANCEL:
+            if (app.state.config.diagnosticsLog) {
+                wchar_t dbg[96]{};
+                swprintf_s(dbg, L"[WinLite++ AltTab] WM_APP_ALTTAB_CANCEL activeDrawer=%d\r\n",
+                           static_cast<int>(app.state.activeDrawer));
+                logAltTabDiag(app, dbg);
+            }
             if (app.state.activeDrawer == DrawerId::AltTab) {
                 closeActiveDrawer(app);
             }
