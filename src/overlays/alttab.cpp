@@ -312,9 +312,19 @@ void AltTabModule::onOpen(const AppState& state) {
 
     auto filtered = buildFiltered(state);
     if (!filtered.empty()) {
-        int clamped = std::clamp(state.altTabSelectedIndex, 0, static_cast<int>(filtered.size()) - 1);
-        selectedIdx_ = clamped;
-        selectedHwnd_ = filtered[static_cast<size_t>(clamped)].item->hwnd;
+        int startIdx = std::clamp(state.altTabSelectedIndex, 0, static_cast<int>(filtered.size()) - 1);
+        if (state.altTabSelectedIndex == 0) {
+            // Skip topmost non-active windows (e.g. PiP/widgets) so a single Alt+Tab
+            // always steps off the currently focused window rather than onto it.
+            for (size_t i = 0; i < filtered.size(); ++i) {
+                if (filtered[i].item->active) {
+                    startIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        selectedIdx_ = startIdx;
+        selectedHwnd_ = filtered[static_cast<size_t>(startIdx)].item->hwnd;
     } else {
         selectedIdx_ = -1;
         selectedHwnd_ = nullptr;

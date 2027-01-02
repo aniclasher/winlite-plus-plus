@@ -1,6 +1,6 @@
 # WinLite++ User Guide
 
-Welcome to the complete user guide for **WinLite++** (v1.2.3), a native C++20 desktop shell for Windows 10/11 built with Win32, Direct2D, DirectWrite, DirectComposition, WIC, and CoreAudio.
+Welcome to the complete user guide for **WinLite++** (v1.2.4), a native C++20 desktop shell for Windows 10/11 built with Win32, Direct2D, DirectWrite, DirectComposition, WIC, and CoreAudio.
 
 - Back to [README](../README.md)
 - Keyboard & mouse shortcuts: [Keybinds Reference](keybinds.md)
@@ -11,7 +11,7 @@ Welcome to the complete user guide for **WinLite++** (v1.2.3), a native C++20 de
 ## 1. Installation, Upgrade & Uninstall
 
 ### Standard Install
-1. Download `WinLitePP-Setup-1.2.3.exe` (and optional `.sha256` checksum) from the latest release.
+1. Download `WinLitePP-Setup-1.2.4.exe` (and optional `.sha256` checksum) from the latest release.
 2. Run the setup wizard. No administrator privileges are required (`RequestExecutionLevel user`).
 
 - **Default directory**: `%LOCALAPPDATA%\Programs\WinLitePP`
@@ -20,11 +20,11 @@ Welcome to the complete user guide for **WinLite++** (v1.2.3), a native C++20 de
 
 ### Silent Install
 ```powershell
-.\WinLitePP-Setup-1.2.3.exe /S
+.\WinLitePP-Setup-1.2.4.exe /S
 ```
 To install to a custom folder:
 ```powershell
-.\WinLitePP-Setup-1.2.3.exe /S /D=C:\Custom\Path
+.\WinLitePP-Setup-1.2.4.exe /S /D=C:\Custom\Path
 ```
 > Note: NSIS requires `/D=` to be the **last** argument and without quotes around the path.
 
@@ -346,11 +346,11 @@ Embeds `src/app.uiaccess.manifest` (`uiAccess="true"`). Only use this if you Aut
 
 ### Build the NSIS Installer
 ```powershell
-pwsh -File installer/build-installer.ps1 -Version 1.2.3
+pwsh -File installer/build-installer.ps1 -Version 1.2.4
 ```
 Optional switches:
 - `-SkipBuild` — package the already-built `build\winlite-pp.exe` and `build\winlite-pp-hook.dll`
 - `-BuildDir <path>` — custom CMake build directory (default: `build`)
 - `-OutDir <path>` — custom output directory (default: `dist`)
 
-Outputs `dist\WinLitePP-Setup-1.2.3.exe` and `dist\WinLitePP-Setup-1.2.3.exe.sha256`.
+Outputs `dist\WinLitePP-Setup-1.2.4.exe` and `dist\WinLitePP-Setup-1.2.4.exe.sha256`.

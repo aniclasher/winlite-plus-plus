@@ -116,6 +116,7 @@ std::atomic<bool> g_hookSuppressWinShell{ true };
 std::atomic<bool> g_hookSuppressVolOsd{ true };
 std::atomic<bool> g_hookDockWinHotkeys{ true };
 std::atomic<bool> g_hookAltTabActive{ false };
+std::atomic<bool> g_hookAltTabPending{ false };
 std::atomic<bool> g_hookAltTabSticky{ false };
 std::atomic<bool> g_hookWinDown{ false };
 std::atomic<bool> g_hookWinComboUsed{ false };
@@ -226,7 +227,8 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
             g_hookAltDown.store(true, std::memory_order_relaxed);
         } else if (isUp) {
             g_hookAltDown.store(false, std::memory_order_relaxed);
-            if (g_hookAltTabActive.load(std::memory_order_relaxed) &&
+            const bool wasPending = g_hookAltTabPending.exchange(false, std::memory_order_acq_rel);
+            if ((g_hookAltTabActive.load(std::memory_order_acquire) || wasPending) &&
                 !g_hookAltTabSticky.load(std::memory_order_relaxed) && target) {
                 PostMessageW(target, WM_APP_ALTTAB_COMMIT, 0, 0);
             }
@@ -289,16 +291,25 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
     // Custom desktop-linked Alt+Tab / Alt+Shift+Tab / Ctrl+Alt+Tab
     // Stay active over fullscreen apps so Alt+Tab never reverts to the native Windows switcher.
     if (vk == VK_TAB && isDown && target && g_hookCustomAltTab.load(std::memory_order_relaxed)) {
-        const bool altHeld = g_hookAltDown.load(std::memory_order_relaxed) ||
-                             ((kbd->flags & LLKHF_ALTDOWN) != 0);
-        // When fsHidden, Win-key tracking is suspended so g_hookWinDown may be stale;
-        // query physical Win key state directly.
+        const bool altHeld = ((kbd->flags & LLKHF_ALTDOWN) != 0) ||
+                             ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+        if (!altHeld) {
+            g_hookAltDown.store(false, std::memory_order_relaxed);
+        }
+        // Query physical Win key state directly so a stale g_hookWinDown (e.g. after
+        // lock/UAC/fullscreen transitions) can never silently suppress custom Alt+Tab.
         const bool winHeld = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
-                             ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0) ||
-                             (!fsHidden && g_hookWinDown.load(std::memory_order_relaxed));
+                             ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
         if (altHeld && !winHeld) {
             const bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
             const bool ctrlHeld  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            g_hookAltDown.store(true, std::memory_order_relaxed);
+            if (ctrlHeld) {
+                g_hookAltTabSticky.store(true, std::memory_order_relaxed);
+                g_hookAltTabPending.store(false, std::memory_order_release);
+            } else if (!g_hookAltTabActive.load(std::memory_order_acquire)) {
+                g_hookAltTabPending.store(true, std::memory_order_release);
+            }
             PostMessageW(target, WM_APP_ALTTAB_STEP,
                          static_cast<WPARAM>(shiftHeld ? -1 : 1),
                          static_cast<LPARAM>(ctrlHeld ? 1 : 0));
@@ -306,8 +317,11 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
         }
     }
 
-    // Cancel Alt+Tab cleanly on Escape if active
-    if (vk == VK_ESCAPE && isDown && target && g_hookAltTabActive.load(std::memory_order_relaxed)) {
+    // Cancel Alt+Tab cleanly on Escape if active or opening
+    if (vk == VK_ESCAPE && isDown && target &&
+        (g_hookAltTabActive.load(std::memory_order_acquire) ||
+         g_hookAltTabPending.load(std::memory_order_acquire))) {
+        g_hookAltTabPending.store(false, std::memory_order_release);
         PostMessageW(target, WM_APP_ALTTAB_CANCEL, 0, 0);
         return 1;
     }
@@ -1463,15 +1477,24 @@ void handleAltTabStep(ShellApp& app, int delta, bool sticky, bool fromRemoteHook
         if (app.state.windows.size() > 1) {
             app.altTab.stepSelection(delta, app.state);
         }
-        // When triggered from Explorer's hook (e.g., over Task Manager / admin windows),
-        // WH_KEYBOARD_LL missed the original Alt keydown. Once drawerHwnd owns foreground,
-        // GetAsyncKeyState(VK_MENU) is no longer UIPI-blocked so we can detect quick taps.
-        if (fromRemoteHook && !sticky && app.drawerHwnd &&
-            GetForegroundWindow() == app.drawerHwnd) {
-            const bool altStillDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-            if (altStillDown) {
-                g_hookAltDown.store(true, std::memory_order_relaxed);
-            } else if (app.altTab.selectedHwnd() != nullptr) {
+        // Detect quick Alt+Tab taps where Alt was released before openDrawer finished.
+        // For remote Explorer hook triggers (e.g., over Task Manager / admin windows),
+        // only trust GetAsyncKeyState(VK_MENU) once drawerHwnd owns foreground (otherwise
+        // UIPI returns 0 even while Alt is still held).
+        if (!sticky) {
+            if (fromRemoteHook) {
+                if (app.drawerHwnd && GetForegroundWindow() == app.drawerHwnd) {
+                    const bool altStillDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                    if (altStillDown) {
+                        g_hookAltDown.store(true, std::memory_order_relaxed);
+                    } else if (app.altTab.selectedHwnd() != nullptr) {
+                        app.altTab.commitSelection(app.state);
+                        return;
+                    }
+                }
+            } else if (!g_hookAltDown.load(std::memory_order_relaxed) &&
+                       (GetAsyncKeyState(VK_MENU) & 0x8000) == 0 &&
+                       app.altTab.selectedHwnd() != nullptr) {
                 app.altTab.commitSelection(app.state);
                 return;
             }
@@ -1501,7 +1524,8 @@ void closeActiveDrawer(ShellApp& app) {
     app.launcherEdgeOpened = false;
     app.launcherClosing = false;
     app.launcherLeaveMs = 0;
-    g_hookAltTabActive.store(false, std::memory_order_relaxed);
+    g_hookAltTabActive.store(false, std::memory_order_release);
+    g_hookAltTabPending.store(false, std::memory_order_release);
     g_hookAltTabSticky.store(false, std::memory_order_relaxed);
     app.activeDrawerRect = {};
     app.filletAnim.to(0.0f, AnimCurve::ExpressiveFastEffects, app.state.config.animScale);
@@ -1605,10 +1629,14 @@ void openDrawer(ShellApp& app, DrawerId id) {
             app.apps.rescanIfChangedAsync();
         }
     }
-    g_hookAltTabActive.store(id == DrawerId::AltTab, std::memory_order_relaxed);
+    g_hookAltTabActive.store(id == DrawerId::AltTab, std::memory_order_release);
+    g_hookAltTabPending.store(false, std::memory_order_release);
 
     IUiModule* mod = getDrawerModule(app, id);
-    if (!mod || !app.drawerHwnd) return;
+    if (!mod || !app.drawerHwnd) {
+        g_hookAltTabActive.store(false, std::memory_order_release);
+        return;
+    }
 
     mod->layout(app.state);
     mod->onOpen(app.state);
